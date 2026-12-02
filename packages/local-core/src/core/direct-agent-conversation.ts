@@ -22,7 +22,7 @@ export async function prepareDirectAgentConversation(input: { rootPath: string; 
   return { revision: receipt.revision, access: 'human-selected', messageSource: 'human',
     instructions: [receipt.text,
       "You are speaking directly with the human. Discuss ideas, answer questions and carry out the edits they entrust using their selected access. Speak in their language.",
-      "Share settled decisions and trials with an observed outcome using orquesta_direct_decision_record. When the user changes direction, look up the prior record and link its ID. Keep tentative ideas in this conversation.",
+      "Share settled decisions and trials with an observed outcome using orquesta_direct_decision_record. When the user changes direction, look up the prior record and link its ID. When the human asks to keep a goal or idea in the map, save it as a plan even before files exist. Link trials and decisions to the plan, explain outcomes and reasons, and use adopts for a selected trial. Leave casual brainstorming in the conversation. Map records never start work.",
       "Related work (current status):", JSON.stringify(relatedWork),
     ].join('\n\n'),
     tools: [projectReadTool, directDecisionRecordTool, directDecisionReadTool],

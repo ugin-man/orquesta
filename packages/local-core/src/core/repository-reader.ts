@@ -147,7 +147,7 @@ function structureSource(row: JsonObject): ProjectStructureSourceUi | null {
   };
 }
 
-function projectMap(documents: RepositoryDocuments) {
+function projectMap(documents: RepositoryDocuments, projectId: string) {
   const files = rows(documents.structureInventory, 'files')
     .flatMap((entry) => {
       const sourceRef = string(entry.source_ref);
@@ -160,10 +160,14 @@ function projectMap(documents: RepositoryDocuments) {
       const entry = object(value);
       const id = string(entry?.id);
       const title = string(entry?.title);
-      if (!entry || !id || !title) return [];
+      if (!entry || !id || !title || (entry.project_id !== undefined && entry.project_id !== projectId)) return [];
       const source = object(entry.source ?? entry.source_ref);
       const author = entry.author ?? entry.agent;
       const causalLinks = rows(entry, 'causal_links');
+      const references = (relationship: string) => causalLinks
+        .filter(link => string(link.relationship) === relationship)
+        .flatMap(link => string(link.activity_id) ?? []);
+      const details = string(entry.details);
       const createdAt = string(entry.created_at);
       return [{
         id, kind: string(entry.kind) ?? 'record', title,
@@ -175,7 +179,10 @@ function projectMap(documents: RepositoryDocuments) {
           return href && label && /^https?:\/\//i.test(href) ? [{ label, href }] : [];
         }),
         planStatus: string(entry.plan_status),
-        supersedes: causalLinks.filter((link) => string(link.relationship) === 'supersedes').flatMap((link) => string(link.activity_id) ?? []),
+        supersedes: references('supersedes'),
+        adopts: references('adopts'),
+        related: references('related'),
+        ...(details ? { details } : {}),
         createdAt
       }];
     })
@@ -1181,7 +1188,7 @@ export function projectSnapshotFromDocuments({ rootPath, projectId, documents, n
     recentEvents,
     organization: organization.snapshot,
     projectStructure: projectStructure(documents),
-    projectMap: projectMap(documents),
+    projectMap: projectMap(documents, projectId ?? stableProjectId(rootPath)),
     inspectionTemplates: inspections.templates,
     inspectionRuns: inspections.runs
   };

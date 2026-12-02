@@ -598,7 +598,7 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
         ? [{ path: entry.path, kind: entry.kind as 'file' | 'directory', ...(entry.kind === 'file' && entry.testFile === true ? { testFile: true } : {}) }]
         : []
     )) : [],
-    activities: Array.isArray(value.projectMap.activities) ? value.projectMap.activities.filter(isRecord).slice(0, 4_096).flatMap((entry) => {
+    activities: Array.isArray(value.projectMap.activities) ? value.projectMap.activities.filter(isRecord).slice(-4_096).flatMap((entry) => {
       if (!nonEmptyText(entry.id, 256) || !nonEmptyText(entry.kind, 128) || !nonEmptyText(entry.title, 1_024)) return [];
       return [{
         id: entry.id,
@@ -614,6 +614,9 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
         )) : [],
         planStatus: typeof entry.planStatus === 'string' ? entry.planStatus : null,
         supersedes: Array.isArray(entry.supersedes) ? entry.supersedes.filter((item): item is string => typeof item === 'string').slice(0, 256) : [],
+        ...(nonEmptyText(entry.details, 4_000) ? { details: entry.details } : {}),
+        adopts: Array.isArray(entry.adopts) ? entry.adopts.filter((item): item is string => nonEmptyText(item, 256)).slice(0, 256) : [],
+        related: Array.isArray(entry.related) ? entry.related.filter((item): item is string => nonEmptyText(item, 256)).slice(0, 256) : [],
       }];
     }) : [],
   } : undefined;
