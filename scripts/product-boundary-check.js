@@ -21,9 +21,11 @@ const workspacePackages = {
       "@openai/codex-sdk": "0.153.3",
       "@orquesta/business-orchestrator": "file:../business-orchestrator",
       "@orquesta/codex-adapter": "file:../codex-adapter",
+      "@orquesta/context-compiler": "file:../context-compiler",
       "@orquesta/contracts": "file:../contracts",
       "@orquesta/event-store": "file:../event-store",
       "@orquesta/execution-kernel": "file:../execution-kernel",
+      "@orquesta/project-structure": "file:../project-structure",
     },
   },
 };
@@ -252,6 +254,14 @@ function localCoreIntegrationImportSpecifiers(
   ).map(({ specifier }) => specifier);
 }
 
+const P3_BUSINESS_CONSUMERS = Object.freeze({
+  "packages/local-core/src/contracts/p3-assistant.ts": { typeOnly: true },
+  "packages/local-core/src/contracts/step-evidence.ts": { typeOnly: true },
+  "packages/local-core/src/core/assistant-request-intake.ts": { typeOnly: false },
+  "packages/local-core/src/core/coordinator-planning.ts": { typeOnly: false },
+  "packages/local-core/src/core/protocol.ts": { typeOnly: false },
+});
+
 function localCoreIntegrationViolation(relativePath, content) {
   const imports = localCoreIntegrationImportSpecifiers(content, relativePath);
   const allowedPath = "packages/local-core/src/core/business-work-order-runtime.ts";
@@ -264,9 +274,29 @@ function localCoreIntegrationViolation(relativePath, content) {
       ? null
       : `Local Core Business seam must import both public package entries exactly once; found [${imports.join(", ")}]: ${relativePath}`;
   }
+  const consumer = P3_BUSINESS_CONSUMERS[relativePath];
+  if (consumer) {
+    const businessEntry = "@orquesta/business-orchestrator";
+    if (imports.some((specifier) => specifier !== businessEntry)) {
+      return `P3 Local Core consumers may use only the public Business package entry [${imports.join(", ")}]: ${relativePath}`;
+    }
+    if (consumer.typeOnly) {
+      const { sourceFile } = parsedModuleLoads(relativePath, content);
+      const typeImports = sourceFile.statements.filter((statement) => (
+        ((ts.isImportDeclaration(statement) && statement.importClause?.isTypeOnly)
+          || (ts.isExportDeclaration(statement) && statement.isTypeOnly))
+        && statement.moduleSpecifier && ts.isStringLiteralLike(statement.moduleSpecifier)
+        && statement.moduleSpecifier.text === businessEntry
+      ));
+      if (typeImports.length !== imports.length) {
+        return `P3 contracts must consume the Business package as types only: ${relativePath}`;
+      }
+    }
+    return null;
+  }
   return imports.length === 0
     ? null
-    : `Business/Event Store integration escaped the single Local Core seam [${imports.join(", ")}]: ${relativePath}`;
+    : `Business/Event Store integration is outside its registered Local Core boundary [${imports.join(", ")}]: ${relativePath}`;
 }
 
 function runtimeFiles(directory) {
@@ -612,13 +642,16 @@ function hasRuntimeJournalAuthority(relativePath, sourceOverride) {
   return found;
 }
 
-function applicationExecutionAuthorityViolations(stateSourceOverride, workspaceSourceOverride) {
+function applicationExecutionAuthorityViolations(stateSourceOverride, workspaceSourceOverride, chatSourceOverride) {
   const statePath = "apps/orquesta-desktop-next/src/application/state.ts";
   const workspacePath = "apps/orquesta-desktop-next/src/features/workspace/WorkspaceView.tsx";
   const stateFile = parsedModuleLoads(statePath, stateSourceOverride).sourceFile;
+  const chatPath = "apps/orquesta-desktop-next/src/features/thread/ChatSurfaceV2.tsx";
   const workspaceFile = parsedModuleLoads(workspacePath, workspaceSourceOverride).sourceFile;
+  const chatFile = parsedModuleLoads(chatPath, chatSourceOverride).sourceFile;
   const stateMembers = [];
-  const workspaceStateAccesses = [];
+  const chatStateAccesses = new Set();
+  const workspaceStateAccesses = new Set();
   function visitState(node) {
     if (ts.isInterfaceDeclaration(node) && node.name.text === "ApplicationState") {
       for (const member of node.members) {
@@ -629,27 +662,34 @@ function applicationExecutionAuthorityViolations(stateSourceOverride, workspaceS
     }
     ts.forEachChild(node, visitState);
   }
-  function visitWorkspace(node) {
-    if (ts.isPropertyAccessExpression(node)
-        && ts.isIdentifier(node.expression)
-        && node.expression.text === "state") {
-      workspaceStateAccesses.push(node.name.text);
+  function collectStateAccesses(file, accesses) {
+    function visit(node) {
+      if (ts.isPropertyAccessExpression(node)
+          && ts.isIdentifier(node.expression) && node.expression.text === "state") {
+        accesses.add(node.name.text);
+      } else if (ts.isElementAccessExpression(node)
+          && ts.isIdentifier(node.expression) && node.expression.text === "state"
+          && ts.isStringLiteralLike(node.argumentExpression)) {
+        accesses.add(node.argumentExpression.text);
+      }
+      ts.forEachChild(node, visit);
     }
-    ts.forEachChild(node, visitWorkspace);
+    visit(file);
   }
   visitState(stateFile);
-  visitWorkspace(workspaceFile);
+  collectStateAccesses(workspaceFile, workspaceStateAccesses);
+  collectStateAccesses(chatFile, chatStateAccesses);
   const violations = [];
   if (stateMembers.filter((name) => name === "executions").length !== 1) {
     violations.push("ApplicationState must keep exactly one executions authority.");
   }
   for (const retired of ["agentActivities", "activeTurns"]) {
-    if (stateMembers.includes(retired) || workspaceStateAccesses.includes(retired)) {
+    if (stateMembers.includes(retired) || workspaceStateAccesses.has(retired) || chatStateAccesses.has(retired)) {
       violations.push(`Renderer execution state must not restore ${retired} as a second authority.`);
     }
   }
-  if (!workspaceStateAccesses.includes("executions")) {
-    violations.push("Workspace must read execution activity from ApplicationState.executions.");
+  if (!chatStateAccesses.has("executions")) {
+    violations.push("Chat must read execution activity from ApplicationState.executions.");
   }
   return violations;
 }
@@ -674,8 +714,14 @@ function readOnlyProjectPathBoundaryViolations(coreSourceOverride, commandsSourc
   if (snapshotBranch === null || snapshotBranch.includes("writerLeases")) {
     violations.push("Repository snapshot and attention reads must stay outside writer leases.");
   }
-  if (folderBody === null || !folderBody.includes("register_read_only_named(&root, None)")) {
-    violations.push("Folder-open inspection must register the project read-only.");
+  const folder = folderBody?.replace(/\s+/gu, "") ?? "";
+  if (!folder.includes('canonical_uuid(&input.selection_ref,"selectionRef")?')
+      || !folder.includes("state.project_folder_selection.lock().await")
+      || !folder.includes("selected.root_for(&selection_ref,&session,window.label())?")) {
+    violations.push("Folder-open inspection must resolve the Native folder selection for the current renderer and window.");
+  }
+  if (!folder.includes("registry.register_read_only_named(&root_path,Some(&input.project_name))?")) {
+    violations.push("Folder-open inspection must register the selected project read-only.");
   }
   if (folderBody !== null
       && (/state\s*\.\s*runtime\s*\.\s*authority/u.test(folderBody)

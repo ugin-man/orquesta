@@ -1,5 +1,6 @@
 import type {
   AssistantContextAction, AssistantContextView, AssistantRequestItem, AssistantRequestUpdate,
+  AssignmentArtifactRef, AssignmentArtifactPreview,
   ComposerAttachment,
   ConversationActivity,
   ConversationActivityCursor,
@@ -960,6 +961,11 @@ export class PreviewDesktopClient implements DesktopClient {
       this.#assistantContext.applicationState = 'not_started';
     }
     return clone(this.#assistantContext);
+  }
+
+  async readAssignmentArtifact(_authority: RuntimeAuthority, artifact: AssignmentArtifactRef): Promise<AssignmentArtifactPreview> {
+    if (!this.#journey) return this.#notConfigured('readAssignmentArtifact');
+    return this.#journey.readArtifact(artifact);
   }
 
   async assistantRequests(_authority: RuntimeAuthority, update?: AssistantRequestUpdate): Promise<AssistantRequestItem[]> {

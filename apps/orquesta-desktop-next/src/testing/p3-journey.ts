@@ -1,7 +1,7 @@
 import { aggregateStepEvidence } from '../../../../packages/local-core/src/contracts/step-evidence';
 import {
   P3_ASSISTANT_ID, P3_COORDINATOR_ID,
-  type AgentSummary, type AssistantRequestItem, type ConversationMessage,
+  type AgentSummary, type AssignmentArtifactRef, type AssignmentArtifactPreview, type AssistantRequestItem, type ConversationMessage,
   type DispatchSendResult, type WorkspaceSnapshot,
 } from '../domain/models';
 import type { SendMessageInput } from '../ports/desktop-client';
@@ -14,6 +14,11 @@ const resultAfter = PREVIEW_WORK_MS + PREVIEW_REVIEW_MS;
 const requestTitle = '顧客CSVの保存前チェック';
 const scope = 'サンプルCSVで追加・更新・エラーの件数を確認し、重複メールはエラーとして表示する。';
 const createdAt = '2026-08-10T08:42:00.000Z';
+const executionId = 'preview-csv-execution';
+const sampleReport = `顧客CSVの保存前チェック
+追加2件、更新1件、エラー1件。
+重複メールの1行はエラー。顧客データへの保存は未実施。
+`;
 const sampleArtifact = {
   path: 'reports/customer-import-preview.md',
   // Digest and length of the example report, not a live filesystem observation.
@@ -106,6 +111,14 @@ export class P3Journey {
     return { result: { receipt: { dispatchId, threadId, turnId }, dispatchRecovery: null }, started: starts };
   }
 
+  readArtifact(artifact: AssignmentArtifactRef): AssignmentArtifactPreview {
+    if (this.#elapsed < resultAfter || artifact.executionId !== executionId
+        || artifact.attempt !== 0 || artifact.path !== sampleArtifact.path) {
+      throw new Error('The sample artifact is unavailable.');
+    }
+    return { path: artifact.path, text: sampleReport };
+  }
+
   requests(): AssistantRequestItem[] {
     if (this.#startedAt === null || this.#sourceMessageId === null) return [];
     const elapsed = this.#elapsed;
@@ -113,7 +126,7 @@ export class P3Journey {
     const start = new Date(this.#startedAt).toISOString();
     const end = new Date(this.#startedAt + resultAfter).toISOString();
     const execution: NonNullable<AssistantRequestItem['execution']> = {
-      id: 'preview-csv-execution', state,
+      id: executionId, state,
       stepProgress: aggregateStepEvidence([{
         stepId: 'csv-check', specialistId: 'csv', specialistLabel: 'CSV担当', taskTitle: requestTitle,
         agentId: implementationId, status: state,
@@ -145,7 +158,12 @@ export class P3Journey {
           targetAgentId: implementationId, senderAgentId: P3_COORDINATOR_ID, senderLabel: 'Coordinator' },
         ...(state === 'completed' ? [{
           id: 'preview-csv-result', kind: 'result' as const, createdAt: end, title: requestTitle, text: reviewedSummary,
-          threadId: null, turnId: null, targetAgentId: P3_ASSISTANT_ID, senderAgentId: P3_COORDINATOR_ID, senderLabel: 'Coordinator', work: execution,
+          threadId: null, turnId: null, targetAgentId: P3_ASSISTANT_ID, senderAgentId: P3_COORDINATOR_ID, senderLabel: 'Coordinator',
+          work: execution, requestRevision: 1,
+          outputs: [{
+            executionId, attempt: 0, title: requestTitle, agentId: implementationId, agentLabel: 'CSV担当',
+            accepted: true, artifacts: [sampleArtifact], checks,
+          }],
         }] : []),
       ],
     }];
