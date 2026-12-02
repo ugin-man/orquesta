@@ -43,6 +43,44 @@ function handler() {
   };
 }
 
+test('explicit per-turn tools do not broaden the default attachment-only route', async () => {
+  const relay = createDynamicToolRelay();
+  const legacy = handler();
+  relay.register({ ...scope, handler: legacy });
+  const replies = [];
+  await relay.dispatch({ ...scope, message: message('legacy-start', { tool: 'orquesta_operation_start' }),
+    respond: (_id, result) => replies.push(result) });
+  assert.equal(replies[0].success, false);
+  assert.equal(legacy.state.calls, 0);
+
+  const custom = handler();
+  const names = ['orquesta_operation_start', 'orquesta_operation_get'];
+  const reservation = relay.reserve({ ...scope, correlationId: 'custom', handlerFactory: () => custom,
+    allowedToolNames: names });
+  names.push('arbitrary_shell');
+  await reservation.commit('turn-2');
+  for (const [index, tool] of ['orquesta_operation_start', 'orquesta_operation_get', 'arbitrary_shell', TOOL_NAME].entries()) {
+    await relay.dispatch({ ...scope, correlationId: 'custom',
+      message: message(`custom-${index}`, { turnId: 'turn-2', tool }),
+      respond: (_id, result) => replies.push(result) });
+  }
+  assert.deepEqual(replies.map(result => result.success), [false, true, true, false, false]);
+  assert.equal(custom.state.calls, 2);
+  await relay.expireTurn(scope.providerConnectionId, scope.threadId, 'turn-2');
+  await relay.dispatch({ ...scope, correlationId: 'custom',
+    message: message('expired-custom', { turnId: 'turn-2', tool: 'orquesta_operation_get' }),
+    respond: (_id, result) => replies.push(result) });
+  assert.equal(replies.at(-1).success, false);
+});
+
+test('invalid tool lists fail before reservation and cannot open a wildcard route', () => {
+  for (const names of [[], ['*'], ['../run'], ['read', 'read'], 'read', Array(33).fill('read'), ['']]) {
+    const relay = createDynamicToolRelay();
+    assert.throws(() => relay.reserve({ ...scope, allowedToolNames: names, handlerFactory: () => handler() }), /allowlist/);
+    assert.throws(() => relay.register({ ...scope, allowedToolNames: names, handler: handler() }), /allowlist/);
+  }
+});
+
 test('relays one exact dynamic tool request without entering approval flow', async () => {
   const relay = createDynamicToolRelay();
   const registered = handler();

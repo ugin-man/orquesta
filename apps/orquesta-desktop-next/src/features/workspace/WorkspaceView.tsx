@@ -31,6 +31,9 @@ import {
   X,
 } from 'lucide-react';
 import type { ApplicationStore } from '../../application/store';
+import { AssistantControls } from './AssistantControls';
+import { ActiveWork, mergeOrchestrationMessages, useOrchestrationRequests } from './OrchestrationActivity';
+import { isP3Specialist } from '../../domain/models';
 import type { ApplicationState, WorkspaceRoute } from '../../application/state';
 import {
   projectLifecycleIsTransitioning,
@@ -57,6 +60,8 @@ import {
 import { Composer } from '../conversation/Composer';
 import { ChatSurfaceV2, loadOlderWithScrollAnchor } from '../thread/ChatSurfaceV2';
 import { WorkflowLab } from './WorkflowLab';
+import { ProjectMapPanel } from './ProjectMapPanel';
+import { LucaProjectObservation } from './LucaProjectObservation';
 import {
   agentStatusCopy,
   approvalDecisionCopy,
@@ -213,10 +218,10 @@ function WorkLedger({
 }) {
   const snapshot = state.snapshot!;
   const openAttention = selectOpenAttention(state);
-  const workOrders = state.businessWorkOrders.slice(0, 3);
+  const assistant = snapshot.agents.find(agent => agent.id === 'p3-assistant');
   const agents = snapshot.agents
-    .filter((agent) => !['orquesta-admin', 'user-support'].includes(agent.id))
-    .slice(0, 8);
+    .filter((agent) => !['p3-assistant', 'orquesta-admin', 'user-support'].includes(agent.id))
+    .filter(agent => agent.id !== 'orchestrator' || !snapshot.agents.some(item => item.id === 'p3-coordinator'));
   return (
     <aside className="work-ledger" aria-labelledby="work-ledger-title">
       <header className="execution-ledger-head" data-tauri-drag-region>
@@ -224,22 +229,15 @@ function WorkLedger({
         <h2 id="work-ledger-title" data-tauri-drag-region>Work</h2>
       </header>
 
-      <section className="ledger-group work-order-group">
-        <header><h3>WORK ORDERS</h3><b>{workOrders.length}</b></header>
-        {state.businessLoading && workOrders.length === 0 && <p className="ledger-empty">LOADING WORK…</p>}
-        {!state.businessLoading && workOrders.length === 0 && snapshot.tasks.slice(0, 2).map((task) => (
-          <div key={task.id} className="ledger-static-work"><i className={`ledger-status status-${task.state}`} /><span><b>{task.title}</b><small>{uiStateCopy(task.state, locale)}</small></span></div>
-        ))}
-        {workOrders.map((item) => (
-          <button key={item.key} type="button" className={selectedWorkOrderKey === item.key ? 'is-selected' : ''} onClick={() => onSelectWorkOrder(item)}>
-            <i className={`ledger-status status-${item.status}`} aria-hidden="true" />
-            <span><b>{item.title}</b><small>{uiStateCopy(item.status, locale)}</small><em>{item.workOrderId}</em></span>
-            <time dateTime={item.createdAt}>R{item.revision}</time>
-          </button>
-        ))}
-      </section>
+      {assistant && <section className="ledger-group assistant-group" aria-label={locale === 'ja' ? '相談の窓口' : 'Conversation partner'}>
+        <header><h3>{locale === 'ja' ? '相談' : 'CONVERSATION'}</h3></header>
+        <button type="button" className={selectedAgentId === assistant.id && !selectedWorkOrderKey ? 'is-selected' : ''} onClick={() => onSelectAgent(assistant.id)}>
+          <i className="ledger-status status-standby" aria-hidden="true" />
+          <span><b>{locale === 'ja' ? 'アシスタント' : 'Assistant'}</b><em>{locale === 'ja' ? '相談・依頼の整理' : 'Discuss and shape requests'}</em></span>
+        </button>
+      </section>}
 
-      <section className="ledger-group running-group">
+      <section className="ledger-group running-group" aria-label={locale === 'ja' ? '作業エージェント' : 'Work agents'}>
         <header><h3>AGENTS</h3><b>{agents.length}</b></header>
         {agents.map((agent) => {
           const decision = openAttention.find((item) => item.sourceAgentId === agent.id);
@@ -497,20 +495,29 @@ function WorkSurface({
   locale,
   selectedAgent,
   selectedAttention,
+  findFile,
 }: Pick<WorkspaceViewProps, 'state' | 'store' | 'locale'> & {
   selectedAgent: AgentSummary;
   selectedAttention: AttentionItem | null;
+  findFile(path: string): void;
 }) {
+  const requests = useOrchestrationRequests(state, store);
+  const conversationState = useMemo(() => ({ ...state,
+    messages: mergeOrchestrationMessages(state.messages, requests.items, selectedAgent.id) }), [state, requests.items, selectedAgent.id]);
   const staleRequests = state.projectedPendingRequests.filter((request) => request.recoveryState === 'stale'
     && (!request.agentId || request.agentId === selectedAgent.id));
   return (
     <>
       <section className="execution-conversation" aria-label={locale === 'ja' ? '作業会話' : 'Work conversation'}>
+        {(selectedAgent.id === 'p3-assistant' || selectedAgent.id === 'p3-coordinator' || isP3Specialist(selectedAgent.id)) && <AssistantControls key={`${state.snapshot?.project.id}:${selectedAgent.id}`} store={store} locale={locale} agentId={selectedAgent.id} />}
+        <ActiveWork items={requests.items} state={state} store={store} ja={locale === 'ja'} />
+        {requests.error && <p className="work-status-error" role="status">{locale === 'ja' ? '仕事の状況を取得できません。会話は引き続き利用できます。' : 'Work status is unavailable. Chat remains available.'}</p>}
         <ChatSurfaceV2
-          state={state}
+          state={conversationState}
           store={store}
           locale={locale}
           agentLabel={selectedAgent.displayName}
+          onOpenChangedFile={({ change }) => findFile(change.path)}
           afterMessages={<>
           {staleRequests.map((request) => (
             <div key={request.requestKey} className="thread-stale-notice" role="status">
@@ -539,11 +546,16 @@ function MapView({
   locale,
   sessionState,
   onSessionStateChange,
+  activityPath,
 }: Pick<WorkspaceViewProps, 'state' | 'store' | 'locale'> & {
   sessionState?: OrquestaMapSessionState;
   onSessionStateChange(state: OrquestaMapSessionState): void;
+  activityPath?: string;
 }) {
   const snapshot = state.snapshot!;
+  const [mapLayer, setMapLayer] = useState<'project' | 'agents'>(activityPath ? 'project' : 'agents');
+  const [fileSearch, setFileSearch] = useState(activityPath);
+  const requests = useOrchestrationRequests(state, store, mapLayer === 'project');
   const [inspectedAgentId, setInspectedAgentId] = useState<string | null>(null);
   const inspectedAgent = inspectedAgentId ? snapshot.agents.find((agent) => agent.id === inspectedAgentId) ?? null : null;
   const inspectedTask = inspectedAgent ? taskForAgent(snapshot, inspectedAgent.id) : null;
@@ -554,9 +566,17 @@ function MapView({
   };
   return (
     <section className="map-route route-enter" aria-labelledby="map-route-title">
+      <nav className="map-layer-tabs" aria-label={locale === 'ja' ? 'マップレイヤー' : 'Map layer'}>
+        <button type="button" className={mapLayer === 'project' ? 'is-active' : ''} aria-pressed={mapLayer === 'project'} onClick={() => setMapLayer('project')}>PROJECT</button>
+        <button type="button" className={mapLayer === 'agents' ? 'is-active' : ''} aria-pressed={mapLayer === 'agents'} onClick={() => setMapLayer('agents')}>AGENTS</button>
+      </nav>
       <div className={`map-route-stage${inspectedAgent ? ' has-map-inspector' : ''}`}>
         <h1 id="map-route-title" className="sr-only">ORQUESTA MAP</h1>
-        <OrquestaMap
+        {mapLayer === 'project' ? <ProjectMapPanel key={snapshot.project.id} snapshot={snapshot} locale={locale}
+          requests={requests.items} plansLoading={requests.loading} plansUnavailable={Boolean(requests.error)}
+          fileSearch={fileSearch} onClearFileSearch={() => setFileSearch(undefined)}
+          observation={<LucaProjectObservation key={snapshot.project.id} snapshot={snapshot} store={store} locale={locale} />}
+        /> : <OrquestaMap
           key={snapshot.project.id}
           snapshot={snapshot}
           selectedAgentId={inspectedAgentId}
@@ -564,8 +584,8 @@ function MapView({
           locale={locale}
           sessionState={sessionState}
           onSessionStateChange={onSessionStateChange}
-        />
-        {inspectedAgent && <aside className="map-selected-agent" aria-label={locale === 'ja' ? 'エージェント詳細' : 'Agent details'}>
+        />}
+        {mapLayer === 'agents' && inspectedAgent && <aside className="map-selected-agent" aria-label={locale === 'ja' ? 'エージェント詳細' : 'Agent details'}>
           <button className="map-selected-close" type="button" onClick={() => setInspectedAgentId(null)} aria-label={locale === 'ja' ? '詳細を閉じる' : 'Close details'}><X aria-hidden="true" /></button>
           <span>SELECTED AGENT</span><h2>{inspectedAgent.displayName}</h2>
           <dl>
@@ -1025,6 +1045,7 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
   const [selectedWorkOrderKey, setSelectedWorkOrderKey] = useState<string | null>(null);
   const [dismissedProjectGuideIds, setDismissedProjectGuideIds] = useState<Set<string>>(() => new Set());
   const [mapSessionStates, setMapSessionStates] = useState<Record<string, OrquestaMapSessionState>>({});
+  const [fileTarget, setFileTarget] = useState<{ projectId: string; path: string } | null>(null);
   const snapshot = state.snapshot;
   const selectedAgent = useMemo(() => snapshot?.agents.find((agent) => agent.id === state.selectedAgentId) ?? snapshot?.agents[0] ?? null, [snapshot, state.selectedAgentId]);
 
@@ -1052,6 +1073,9 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
   const projectSurface = selectProjectSurface(projectLifecycle);
   const inactive = projectSurface !== 'ready' || !snapshot || !selectedAgent;
   const renderedRoute = inactive ? 'work' : state.route;
+  useEffect(() => {
+    if (renderedRoute !== 'map' || fileTarget?.projectId !== snapshot?.project.id) setFileTarget(null);
+  }, [renderedRoute, snapshot?.project.id, fileTarget]);
   const storedNavigationCompact = state.settings?.navigationCompact ?? true;
   const navigationExpandedPreference = navigationExpandedIntent ?? !storedNavigationCompact;
   const navigationExpanded = !inactive && (navigationResizeActive || navigationExpandedPreference);
@@ -1275,11 +1299,21 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
         {workLedgerVisible && <WorkLedger state={state} selectedAgentId={selectedAgent.id} selectedWorkOrderKey={selectedWorkOrderKey} onSelectAgent={selectAgent} onSelectWorkOrder={selectWorkOrder} onViewHistory={() => store.setRoute('history')} locale={locale} />}
         {workLedgerVisible && <WorkLedgerDivider width={workLedgerWidth} locale={locale} onResize={setWorkLedgerWidth} onCommit={commitWorkLedgerWidth} />}
         <main id="main-content" className="execution-workspace route-enter">
-          <WorkSurface state={state} store={store} locale={locale} selectedAgent={selectedAgent} selectedAttention={selectedAttention} />
-          <div className="ledger-composer-slot"><Composer state={state} store={store} locale={locale} guideDismissed={guideDismissed} onDismissGuide={dismissProjectGuide} /></div>
+          <WorkSurface state={state} store={store} locale={locale} selectedAgent={selectedAgent} selectedAttention={selectedAttention}
+            findFile={path => {
+              if (!snapshot) return;
+              setFileTarget({ projectId: snapshot.project.id, path });
+              store.setRoute('map');
+            }} />
+          <div className="ledger-composer-slot">
+            {snapshot && <LucaProjectObservation key={snapshot.project.id} snapshot={snapshot} store={store} locale={locale} />}
+            <Composer state={state} store={store} locale={locale} guideDismissed={guideDismissed} onDismissGuide={dismissProjectGuide} />
+          </div>
         </main>
       </> : <main id="main-content" className="route-workspace">
         {renderedRoute === 'map' && snapshot && <MapView
+          key={snapshot.project.id}
+          activityPath={fileTarget?.projectId === snapshot.project.id ? fileTarget.path : undefined}
           state={state}
           store={store}
           locale={locale}

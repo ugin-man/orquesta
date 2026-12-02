@@ -1,6 +1,12 @@
 {
   "schemaVersion": 1,
   "methods": {
+    "assistant.planning.start": { "responseType": "assistant.requests.result", "rendererExposed": true, "mutationKind": "inspection", "projectRequirement": "activated", "attachmentsAllowed": false, "recoveryStrategy": "core_inspection_operation", "defaultTimeoutMs": 30000 },
+    "assistant.initialize": { "responseType": "assistant.context.result", "rendererExposed": true, "mutationKind": "inspection", "projectRequirement": "activated", "attachmentsAllowed": false, "recoveryStrategy": "core_inspection_operation", "defaultTimeoutMs": 30000 },
+    "assistant.context.read": { "responseType": "assistant.context.result", "rendererExposed": true, "mutationKind": "read_only", "projectRequirement": "activated", "attachmentsAllowed": false, "recoveryStrategy": "none", "defaultTimeoutMs": 30000 },
+    "assistant.context.save": { "responseType": "assistant.context.result", "rendererExposed": true, "mutationKind": "inspection", "projectRequirement": "activated", "attachmentsAllowed": false, "recoveryStrategy": "core_inspection_operation", "defaultTimeoutMs": 30000 },
+    "assistant.requests.read": { "responseType": "assistant.requests.result", "rendererExposed": true, "mutationKind": "read_only", "projectRequirement": "activated", "attachmentsAllowed": false, "recoveryStrategy": "none", "defaultTimeoutMs": 30000 },
+    "assistant.requests.update": { "responseType": "assistant.requests.result", "rendererExposed": true, "mutationKind": "inspection", "projectRequirement": "activated", "attachmentsAllowed": false, "recoveryStrategy": "core_inspection_operation", "defaultTimeoutMs": 30000 },
     "repository.select": { "responseType": "repository.snapshot.result", "rendererExposed": false, "mutationKind": "lifecycle", "projectRequirement": "internal_root", "attachmentsAllowed": false, "recoveryStrategy": "native_lifecycle", "defaultTimeoutMs": 180000 },
     "repository.get-snapshot": { "responseType": "repository.snapshot.result", "rendererExposed": true, "mutationKind": "read_only", "projectRequirement": "activated", "attachmentsAllowed": false, "recoveryStrategy": "none", "defaultTimeoutMs": 30000 },
     "repository.attention-history": { "responseType": "repository.attention-history.result", "rendererExposed": true, "mutationKind": "read_only", "projectRequirement": "activated", "attachmentsAllowed": false, "recoveryStrategy": "none", "defaultTimeoutMs": 30000 },

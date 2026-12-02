@@ -1,0 +1,78 @@
+.orquesta-changed-files {
+  padding: 0 0 3px 22px;
+  color: var(--ink, #555464);
+  font: 9px/1.4 var(--mono, monospace);
+}
+
+.orquesta-changed-files [data-changed-file] {
+  width: 100%;
+  min-height: 24px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto 12px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.orquesta-changed-files [data-changed-file]:hover {
+  background: var(--hair, #ededf0);
+}
+
+.orquesta-changed-files [data-changed-file]:focus-visible {
+  outline: 2px solid var(--blue, #5655d8);
+  outline-offset: -2px;
+}
+
+.orquesta-changed-files [data-changed-file] > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.orquesta-changed-files [data-changed-file] .is-added {
+  grid-column: 2;
+  color: #39745c;
+}
+
+.orquesta-changed-files [data-changed-file] .is-removed {
+  grid-column: 3;
+  color: #a14b5a;
+}
+
+[data-theme="dark"] .orquesta-changed-files [data-changed-file] .is-added {
+  color: #8cd2b1;
+}
+
+[data-theme="dark"] .orquesta-changed-files [data-changed-file] .is-removed {
+  color: #f1a1ad;
+}
+
+.orquesta-changed-files [data-changed-file] svg {
+  grid-column: 4;
+  width: 12px;
+  height: 12px;
+}
+
+.orquesta-changed-files [data-changed-file][aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.orquesta-changed-files > p,
+.orquesta-changed-file-details {
+  margin: 2px 4px 5px;
+}
+
+.orquesta-changed-file-details {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}

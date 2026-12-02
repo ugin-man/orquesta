@@ -11,7 +11,8 @@ import {
   providerThreadSourceIdentity,
   projectConversation,
   projectLucaConversation,
-  type CanonicalCodexAdapter
+  type CanonicalCodexAdapter,
+  type DesktopRuntimeSendInput
 } from './desktop-codex-service';
 import { MessageLedger as FixedMessageLedger } from './message-ledger-v2';
 
@@ -135,13 +136,13 @@ function createAdapterDouble() {
     })),
     runtimeInfo: vi.fn(async ({ probe }) => ({
       ok: true,
-      sdk_version: '0.144.5',
-      codex_version: '0.144.5',
-      runtime_package_version: '0.144.5-win32-x64',
+      sdk_version: '0.153.3',
+      codex_version: '0.153.3',
+      runtime_package_version: '0.153.3-win32-x64',
       target_triple: 'x86_64-pc-windows-msvc',
       platform_family: probe ? 'windows' : null,
       platform_os: probe ? 'windows' : null,
-      user_agent: probe ? 'codex-cli/0.144.5' : null,
+      user_agent: probe ? 'codex-cli/0.153.3' : null,
       provider_connection_id: probe ? 'provider-generation-a' : null
     })),
     respondToApproval: vi.fn(async (input) => ({
@@ -174,6 +175,65 @@ function expectedProjectThreadBoundary(rootPath = 'C:\\repo') {
     }
   };
 }
+
+test('a human skill mention uses the project catalog on both send and steer', async () => {
+  const { adapter } = createAdapterDouble();
+  const originalInfo = vi.mocked(adapter.runtimeInfo).getMockImplementation()!;
+  const skill = { name: 'design:asset-review', path: 'C:/skills/review/SKILL.md' };
+  vi.mocked(adapter.runtimeInfo).mockImplementation(async input => ({
+    ...await originalInfo(input), conversation_skill_catalog: [skill],
+  }));
+  const service = new DesktopCodexService({ adapter, messageLedger: null });
+  try {
+    const source = { projectId: 'repo-1', rootPath: 'C:\\repo', targetAgentId: 'frontend' };
+    const text = '$design:asset-review Review the files.';
+    const turn = await service.sendMessage({ ...source, correlationId: 'skill-send', threadId: null,
+      requestedModel: null, recommendedModel: null, attachments: [], humanSkillMentions: true, text });
+    const selected = { type: 'skill', ...skill };
+    expect(vi.mocked(adapter.startTurn).mock.calls[0][0].input).toContainEqual(selected);
+    await service.steerTurn({ ...source, ...turn, correlationId: 'skill-steer', text });
+    expect(vi.mocked(adapter.steerTurn).mock.lastCall?.[0].input).toContainEqual(selected);
+    await service.steerTurn({ ...source, ...turn, correlationId: 'unknown-steer', text: '$unknown Review.' });
+    expect(vi.mocked(adapter.steerTurn).mock.lastCall?.[0].input).toEqual([expect.objectContaining({ type: 'text' })]);
+    expect(adapter.runtimeInfo).toHaveBeenCalledWith(expect.objectContaining({ cwd: source.rootPath, includeToolConfiguration: true }));
+  } finally {
+    await service.shutdown();
+  }
+});
+
+test('assistant policy preserves the Native intent fingerprint and updates instructions on the next turn', async () => {
+  const { adapter } = createAdapterDouble();
+  const originalInfo = vi.mocked(adapter.runtimeInfo).getMockImplementation()!;
+  vi.mocked(adapter.runtimeInfo).mockImplementation(async input => ({ ...await originalInfo({ ...input, probe: true }), mcp_server_names: ['external-mutations'], conversation_disabled_skill_paths: ['C:/global/skills/operator/SKILL.md'] }));
+  let turn = 0;
+  vi.mocked(adapter.startTurn).mockImplementation(async input => ({ ok: true, thread_id: input.threadId, turn_id: `assistant-turn-${++turn}` }));
+  const service = new DesktopCodexService({ adapter, messageLedger: null });
+  const applied = vi.fn(async () => {});
+  let version = 'instructions-A';
+  const prepareConversation = vi.fn(async () => ({ revision: version, instructions: version, tools: [],
+    bindTools: () => ({ handle: vi.fn(), expire: vi.fn(async () => {}) }), applied }));
+  const input: DesktopRuntimeSendInput = { correlationId: 'assistant-send-a', messageId: 'assistant-message-a',
+    rootPath: 'C:\\repo', projectId: 'project-1', targetAgentId: 'p3-assistant', threadId: null,
+    text: '相談です', attachments: [], selectedContextIds: [], requestedModel: 'gpt-5.6-sol', recommendedModel: null,
+    sandbox: 'danger-full-access', approvalPolicy: 'never', prepareConversation };
+  input.actionFingerprint = await dispatchActionFingerprintForSend(input);
+  await service.sendMessage(input);
+  expect(prepareConversation).toHaveBeenCalledWith(input.actionFingerprint);
+  const admission = vi.mocked(adapter.createThread).mock.calls[0][0];
+  expect(admission.params).toMatchObject({ sandbox: 'read-only', approvalPolicy: 'never' });
+  expect(admission.params.config).not.toHaveProperty('mcp_servers');
+  expect(admission.params.config).not.toHaveProperty('skills');
+  expect(vi.mocked(adapter.startTurn).mock.calls[0][0].params).toMatchObject({ sandboxPolicy: { type: 'readOnly', networkAccess: false },
+    collaborationMode: { settings: { developer_instructions: expect.stringContaining('instructions-A') } } });
+  version = 'instructions-B';
+  const next = { ...input, threadId: 'thread-new', correlationId: 'assistant-send-b', messageId: 'assistant-message-b', text: '続きを相談' };
+  next.actionFingerprint = await dispatchActionFingerprintForSend(next);
+  await service.sendMessage(next); await service.sendMessage(next);
+  expect(adapter.startTurn).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(adapter.startTurn).mock.calls[1][0].params).toMatchObject({ collaborationMode: { settings: { developer_instructions: expect.stringContaining('instructions-B') } } });
+  expect(applied).toHaveBeenCalledTimes(2);
+  await service.shutdown();
+});
 
 describe('DesktopCodexService', () => {
   test('forwards connection observations before queued thread work without admitting a thread', async () => {
@@ -524,6 +584,162 @@ describe('DesktopCodexService', () => {
         serviceTier: 'fast',
       }),
     }));
+  });
+
+  const readOnlyInput: DesktopRuntimeSendInput = {
+    correlationId: 'corr-read-only', projectId: 'repo-1', rootPath: 'C:\\repo',
+    threadId: null, targetAgentId: 'probe-reader', text: 'Read the project note.',
+    attachments: [], recommendedModel: null, requestedModel: null, sandbox: 'read-only'
+  };
+
+  test.each([null, 'thread-saved'])('keeps a normal read-only conversation read-only on admission and turn/start (%s)', async (threadId) => {
+    const double = createAdapterDouble();
+    const service = new DesktopCodexService({ adapter: double.adapter });
+    await service.sendMessage({ ...readOnlyInput, threadId });
+
+    const admission = threadId ? double.adapter.resumeThread : double.adapter.createThread;
+    expect(admission).toHaveBeenCalledWith(expect.objectContaining({
+      params: expect.objectContaining({ sandbox: 'read-only', approvalPolicy: 'never' })
+    }));
+    expect(double.adapter.startTurn).toHaveBeenCalledWith(expect.objectContaining({
+      params: expect.objectContaining({
+        approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false }
+      })
+    }));
+  });
+
+  test('reapplies read-only at every turn even when the loaded thread is reused', async () => {
+    const double = createAdapterDouble();
+    const service = new DesktopCodexService({ adapter: double.adapter });
+    await service.sendMessage(readOnlyInput);
+    await service.sendMessage({ ...readOnlyInput, correlationId: 'corr-read-again', threadId: 'thread-new' });
+    expect(double.adapter.createThread).toHaveBeenCalledTimes(1);
+    expect(double.adapter.resumeThread).not.toHaveBeenCalled();
+    expect(double.adapter.startTurn).toHaveBeenCalledTimes(2);
+    for (const [call] of double.adapter.startTurn.mock.calls) {
+      expect(call.params).toMatchObject({
+        approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false }
+      });
+    }
+  });
+
+  test('re-admits a writable conversation before changing it to read-only', async () => {
+    const double = createAdapterDouble();
+    const service = new DesktopCodexService({ adapter: double.adapter });
+    const saved = { ...readOnlyInput, threadId: 'thread-saved' };
+    await service.sendMessage({ ...saved, sandbox: 'danger-full-access', approvalPolicy: 'never' });
+    await service.sendMessage({ ...saved, correlationId: 'corr-restrict' });
+    expect(double.adapter.resumeThread).toHaveBeenCalledTimes(2);
+    expect(double.adapter.resumeThread.mock.calls[1][0].params).toMatchObject({
+      sandbox: 'read-only', approvalPolicy: 'never'
+    });
+    expect(double.adapter.startTurn.mock.calls[1][0].params).toMatchObject({
+      approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false }
+    });
+  });
+
+  test('revalidates read-only after a provider reconnect', async () => {
+    const double = createAdapterDouble();
+    const service = new DesktopCodexService({ adapter: double.adapter });
+    const saved = { ...readOnlyInput, threadId: 'thread-saved' };
+    await service.sendMessage(saved);
+    double.adapter.runtimeInfo.mockResolvedValue({ ok: true, provider_connection_id: 'provider-generation-b' });
+    await service.sendMessage({ ...saved, correlationId: 'corr-read-reconnected' });
+    expect(double.adapter.resumeThread).toHaveBeenCalledTimes(2);
+    expect(double.adapter.resumeThread.mock.calls[1][0].params).toMatchObject({
+      sandbox: 'read-only', approvalPolicy: 'never'
+    });
+  });
+
+  test.each([
+    { sandbox: 'workspace-write', approval_policy: 'never', error: 'provider_sandbox_profile_mismatch' },
+    { sandbox: 'danger-full-access', approval_policy: 'never', error: 'provider_sandbox_profile_mismatch' },
+    { sandbox: 'read-only', approval_policy: 'on-request', error: 'provider_approval_profile_mismatch' }
+  ])('refuses to start when read-only admission comes back as $sandbox / $approval_policy', async (actual) => {
+    const double = createAdapterDouble();
+    double.adapter.createThread.mockResolvedValue({
+      ok: true, thread_id: 'thread-mismatch',
+      runtime_profile: {
+        cwd: 'C:\\repo', runtime_workspace_roots: ['C:\\repo'], instruction_sources: [],
+        sandbox: actual.sandbox, approval_policy: actual.approval_policy
+      }
+    });
+    const service = new DesktopCodexService({ adapter: double.adapter });
+    await expect(service.sendMessage(readOnlyInput)).rejects.toThrow(actual.error);
+    expect(double.adapter.startTurn).not.toHaveBeenCalled();
+  });
+
+  test('rejects an escalation-enabled read-only request before recording or dispatching it', async () => {
+    const double = createAdapterDouble();
+    const record = vi.fn(async () => true);
+    const service = new DesktopCodexService({ adapter: double.adapter, messageLedger: { record } });
+    await expect(service.sendMessage({ ...readOnlyInput, approvalPolicy: 'on-request' }))
+      .rejects.toThrow('read_only_approval_policy_required');
+    expect(record).not.toHaveBeenCalled();
+    expect(double.adapter.createThread).not.toHaveBeenCalled();
+    expect(double.adapter.startTurn).not.toHaveBeenCalled();
+  });
+
+  test.each(['read_only', '', false, 7])('rejects invalid sandbox %s instead of falling back to workspace-write', async (sandbox) => {
+    const double = createAdapterDouble();
+    const record = vi.fn(async () => true);
+    const service = new DesktopCodexService({ adapter: double.adapter, messageLedger: { record } });
+    await expect(service.sendMessage({ ...readOnlyInput, sandbox: sandbox as DesktopRuntimeSendInput['sandbox'] }))
+      .rejects.toThrow('invalid_runtime_sandbox');
+    expect(record).not.toHaveBeenCalled();
+    expect(double.adapter.createThread).not.toHaveBeenCalled();
+    expect(double.adapter.startTurn).not.toHaveBeenCalled();
+  });
+
+  test('fingerprints the effective read-only policy and does not replay an old receipt with broader access', async () => {
+    const fingerprint = await dispatchActionFingerprintForSend(readOnlyInput);
+    expect(await dispatchActionFingerprintForSend({ ...readOnlyInput, approvalPolicy: 'never' })).toBe(fingerprint);
+    const double = createAdapterDouble();
+    const service = new DesktopCodexService({ adapter: double.adapter });
+    await service.sendMessage({ ...readOnlyInput, actionFingerprint: fingerprint });
+    await service.sendMessage({ ...readOnlyInput, approvalPolicy: 'never', actionFingerprint: fingerprint });
+    expect(double.adapter.startTurn).toHaveBeenCalledTimes(1);
+    await expect(service.sendMessage({ ...readOnlyInput, sandbox: 'workspace-write', approvalPolicy: 'never' }))
+      .rejects.toThrow('message_action_fingerprint_mismatch');
+    expect(double.adapter.startTurn).toHaveBeenCalledTimes(1);
+  });
+
+  test('disables native agents for a host-controlled role on create, cache and reconnect', async () => {
+    const double = createAdapterDouble();
+    const service = new DesktopCodexService({ adapter: double.adapter });
+    const input = { ...readOnlyInput, nativeAgentPolicy: 'disabled' as const };
+    await service.sendMessage(input);
+    await service.sendMessage({ ...input, correlationId: 'role-cached', threadId: 'thread-new' });
+    expect(double.adapter.resumeThread).not.toHaveBeenCalled();
+    double.adapter.runtimeInfo.mockResolvedValue({ ok: true, codex_version: '0.153.3', provider_connection_id: 'reconnected' });
+    await service.sendMessage({ ...input, correlationId: 'role-reconnected', threadId: 'thread-new' });
+    for (const method of [double.adapter.createThread, double.adapter.resumeThread]) {
+      expect(method).toHaveBeenCalledWith(expect.objectContaining({ params: expect.objectContaining({
+        config: expect.objectContaining({ agents: { enabled: false } }),
+        sandbox: 'read-only', approvalPolicy: 'never'
+      }) }));
+    }
+  });
+
+  test.each(['0.144.5', undefined])('passes the role configuration to the connected provider with version %s', async (codex_version) => {
+    const double = createAdapterDouble();
+    double.adapter.runtimeInfo.mockResolvedValue({ ok: true, codex_version, provider_connection_id: 'old' });
+    const service = new DesktopCodexService({ adapter: double.adapter });
+    await service.sendMessage({ ...readOnlyInput, nativeAgentPolicy: 'disabled' });
+    expect(double.adapter.createThread.mock.calls[0][0].params.config.agents).toEqual({ enabled: false });
+    expect(double.adapter.startTurn).toHaveBeenCalledOnce();
+  });
+
+  test('includes role policy in retry identity without changing existing conversation fingerprints', async () => {
+    expect(await dispatchActionFingerprintForSend(readOnlyInput)).not.toBe(
+      await dispatchActionFingerprintForSend({ ...readOnlyInput, nativeAgentPolicy: 'disabled' })
+    );
+    const double = createAdapterDouble();
+    const service = new DesktopCodexService({ adapter: double.adapter });
+    await service.sendMessage(readOnlyInput);
+    await service.sendMessage({ ...readOnlyInput, correlationId: 'restrict-role', threadId: 'thread-new', nativeAgentPolicy: 'disabled' });
+    expect(double.adapter.resumeThread).toHaveBeenCalledTimes(1);
+    expect(double.adapter.resumeThread.mock.calls[0][0].params.config.agents.enabled).toBe(false);
   });
 
   test('refreshes the provider-confirmed model identity when an existing thread changes model', async () => {
@@ -1729,10 +1945,10 @@ describe('DesktopCodexService', () => {
     const double = createAdapterDouble();
     const service = new DesktopCodexService({ adapter: double.adapter });
     await expect(service.getRuntimeInfo({ probe: false })).resolves.toMatchObject({
-      status: 'not_started', adapter: 'app_server', sdkVersion: '0.144.5', integrity: 'unverified'
+      status: 'not_started', adapter: 'app_server', sdkVersion: '0.153.3', integrity: 'unverified'
     });
     await expect(service.getRuntimeInfo({ probe: true })).resolves.toMatchObject({
-      status: 'ready', platformFamily: 'windows', userAgent: 'codex-cli/0.144.5',
+      status: 'ready', platformFamily: 'windows', userAgent: 'codex-cli/0.153.3',
       providerConnectionId: 'provider-generation-a'
     });
     const serialized = JSON.stringify(await service.getRuntimeInfo({ probe: false }));

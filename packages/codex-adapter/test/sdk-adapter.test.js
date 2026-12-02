@@ -314,9 +314,9 @@ test("reports pinned SDK metadata without creating a client and keeps thread rea
   assert.equal(info.adapter_package, "@orquesta/codex-adapter");
   assert.equal(info.adapter_package_version, "0.5.0-next.0");
   assert.equal(info.sdk_package, "@openai/codex-sdk");
-  assert.equal(info.sdk_version, "0.144.5");
+  assert.equal(info.sdk_version, "0.153.3");
   assert.equal(info.codex_package, "@openai/codex");
-  assert.equal(info.codex_version, "0.144.5");
+  assert.equal(info.codex_version, "0.153.3");
   assert.equal(factoryCalls, 0);
   assert.equal(JSON.stringify(info).includes("executable"), false);
 

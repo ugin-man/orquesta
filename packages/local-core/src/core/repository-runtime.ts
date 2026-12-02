@@ -1,7 +1,11 @@
 import { watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
-import type { OrquestaUiSnapshot } from '../contracts/orquesta-ui';
+import { isGeneratedDirectoryName } from '@orquesta/project-structure/src/project-file-inventory.js';
+import type { OrquestaUiSnapshot, ProjectMapUiSnapshot } from '../contracts/orquesta-ui';
 import { readRepositorySnapshot } from './repository-reader';
+
+type SkillCatalog = NonNullable<OrquestaUiSnapshot['availableSkills']>;
+type FileInventory = Pick<ProjectMapUiSnapshot, 'files' | 'filesSource' | 'filesPartial' | 'testFiles'>;
 
 interface CloseableWatcher {
   close(): void;
@@ -15,21 +19,24 @@ export interface RepositoryRuntimeOptions {
   readSnapshot?: (rootPath: string, projectId?: string) => Promise<OrquestaUiSnapshot>;
   watchDirectory?: (
     directory: string,
-    onChange: (changedPath?: string) => void,
+    onChange: (changedPath?: string, event?: 'rename' | 'change') => void,
     onError: (error: Error) => void,
     options?: WatchOptions
   ) => CloseableWatcher;
   debounceMs?: number;
+  readAvailableSkills?: (rootPath: string) => Promise<SkillCatalog>;
+  enrichSkills?: (rootPath: string, catalog: SkillCatalog, signal: AbortSignal) => AsyncIterable<SkillCatalog>;
+  readProjectFiles?: (rootPath: string, signal: AbortSignal) => Promise<FileInventory>;
 }
 
 function defaultWatchDirectory(
   directory: string,
-  onChange: (changedPath?: string) => void,
+  onChange: (changedPath?: string, event?: 'rename' | 'change') => void,
   onError: (error: Error) => void,
   options: WatchOptions = {}
 ): FSWatcher {
-  const watcher = watch(directory, { persistent: false, recursive: options.recursive ?? false }, (_eventType, filename) => {
-    onChange(filename === null ? undefined : String(filename));
+  const watcher = watch(directory, { persistent: false, recursive: options.recursive ?? false }, (event, filename) => {
+    onChange(filename === null ? undefined : String(filename), event);
   });
   watcher.on('error', onError);
   return watcher;
@@ -58,6 +65,11 @@ export class RepositoryRuntime {
   readonly #watchDirectory: NonNullable<RepositoryRuntimeOptions['watchDirectory']>;
   readonly #debounceMs: number;
   readonly #listeners = new Set<(snapshot: OrquestaUiSnapshot) => void>();
+  readonly #readAvailableSkills?: (rootPath: string) => Promise<SkillCatalog>;
+  readonly #enrichSkills?: RepositoryRuntimeOptions['enrichSkills'];
+  #skillAbort?: AbortController;
+  #catalogKey?: string;
+  #initialized = false;
   #snapshot: OrquestaUiSnapshot | null = null;
   #projectId: string | null = null;
   #rootPath: string | null = null;
@@ -65,11 +77,22 @@ export class RepositoryRuntime {
   #refreshTimer: ReturnType<typeof setTimeout> | null = null;
   #watchGeneration = 0;
   readonly #activeRefreshes = new Set<Promise<OrquestaUiSnapshot>>();
+  #skills: SkillCatalog | undefined;
+  #skillRequest = 0;
+  readonly #readProjectFiles?: RepositoryRuntimeOptions['readProjectFiles'];
+  #inventory: FileInventory | null = null;
+  #inventoryWatcher: CloseableWatcher | null = null;
+  #inventoryAbort: AbortController | null = null;
+  #inventoryTimer: ReturnType<typeof setTimeout> | null = null;
+  #rescanRequested = false;
 
   constructor(options: RepositoryRuntimeOptions = {}) {
     this.#readSnapshot = options.readSnapshot ?? ((rootPath, projectId) => readRepositorySnapshot(rootPath, { projectId }));
     this.#watchDirectory = options.watchDirectory ?? defaultWatchDirectory;
     this.#debounceMs = options.debounceMs ?? 180;
+    this.#readAvailableSkills = options.readAvailableSkills;
+    this.#enrichSkills = options.enrichSkills;
+    this.#readProjectFiles = options.readProjectFiles;
   }
 
   subscribe(listener: (snapshot: OrquestaUiSnapshot) => void): () => void {
@@ -79,23 +102,34 @@ export class RepositoryRuntime {
 
   async select(input: { projectId: string; rootPath: string }): Promise<OrquestaUiSnapshot> {
     const watchGeneration = ++this.#watchGeneration;
+    this.#resetSkills();
+    this.#resetInventory();
     this.#closeWatchers();
     this.#clearRefreshTimer();
     this.#projectId = input.projectId;
     this.#rootPath = input.rootPath;
+    this.#skills = undefined;
     const next = await this.#projectSnapshot(input.rootPath, input.projectId);
+    if (watchGeneration !== this.#watchGeneration) throw new Error('repository_selection_superseded');
     if (next.project.id !== input.projectId) throw new Error('repository_project_identity_mismatch');
     this.#projectId = input.projectId;
     this.#snapshot = structuredClone(next);
+    this.#initialized = true;
     this.#rootPath = next.project.rootPathLabel ?? input.rootPath;
     if (this.#startWatching(this.#rootPath, watchGeneration)) {
       this.#snapshot.project.repositoryDisplayState = 'watching';
     }
+    void this.refreshAvailableSkills();
+    this.#watchProjectFiles(this.#rootPath, watchGeneration);
+    this.scheduleProjectFiles(0);
     return structuredClone(this.#snapshot);
   }
 
   selectUninitialized(input: { projectId: string; rootPath: string }): OrquestaUiSnapshot {
     this.#watchGeneration += 1;
+    this.#resetSkills();
+    this.#resetInventory();
+    this.#skills = undefined;
     this.#closeWatchers();
     this.#clearRefreshTimer();
     this.#projectId = input.projectId;
@@ -126,7 +160,55 @@ export class RepositoryRuntime {
       inspectionTemplates: [],
       inspectionRuns: []
     };
+    this.#watchProjectFiles(input.rootPath, this.#watchGeneration);
+    this.scheduleProjectFiles(0);
     return structuredClone(this.#snapshot);
+  }
+
+  scheduleProjectFiles(delay = 180): void {
+    if (!this.#readProjectFiles || !this.#snapshot || !this.#rootPath) return;
+    if (this.#inventoryAbort) { this.#rescanRequested = true; return; }
+    if (this.#inventoryTimer) return;
+    this.#inventoryTimer = setTimeout(() => { this.#inventoryTimer = null; void this.#scanFiles(); }, delay);
+    this.#inventoryTimer.unref?.();
+  }
+
+  async #scanFiles(): Promise<void> {
+    if (!this.#readProjectFiles || !this.#rootPath || !this.#snapshot) return;
+    const controller = new AbortController();
+    this.#inventoryAbort = controller;
+    try {
+      const inventory = await this.#readProjectFiles(this.#rootPath, controller.signal);
+      if (controller.signal.aborted || !this.#snapshot) return;
+      const previous = this.#inventory;
+      if (previous && previous.filesPartial === inventory.filesPartial &&
+          previous.testFiles?.count === inventory.testFiles?.count && previous.files.length === inventory.files.length &&
+          previous.files.every((file, index) => file.path === inventory.files[index].path && file.kind === inventory.files[index].kind)) return;
+      this.#inventory = { ...inventory, filesSource: 'filesystem' };
+      this.#snapshot.projectMap = { activities: [], ...this.#snapshot.projectMap, ...this.#inventory };
+      this.#emit();
+    } catch {
+      if (!controller.signal.aborted && this.#snapshot) {
+        const map = this.#snapshot.projectMap;
+        this.#inventory = { files: map?.files ?? [], filesSource: map?.filesSource, filesPartial: true, testFiles: null };
+        this.#snapshot.projectMap = { activities: [], ...map, ...this.#inventory };
+        this.#emit();
+      }
+    } finally {
+      if (controller === this.#inventoryAbort) {
+        this.#inventoryAbort = null;
+        if (this.#rescanRequested) { this.#rescanRequested = false; this.scheduleProjectFiles(); }
+      }
+    }
+  }
+
+  #resetInventory(): void {
+    this.#inventoryAbort?.abort();
+    this.#inventoryAbort = null;
+    if (this.#inventoryTimer) clearTimeout(this.#inventoryTimer);
+    this.#inventoryTimer = null;
+    this.#rescanRequested = false;
+    this.#inventory = null;
   }
 
   getSnapshot(): OrquestaUiSnapshot {
@@ -134,15 +216,72 @@ export class RepositoryRuntime {
     return structuredClone(this.#snapshot);
   }
 
+  async refreshAvailableSkills(connected = true): Promise<void> {
+    const request = ++this.#skillRequest;
+    if (!this.#readAvailableSkills || !this.#rootPath || !this.#snapshot || this.#snapshot.project.id !== this.#projectId) return;
+    const generation = this.#watchGeneration;
+    const rootPath = this.#rootPath;
+    let skills: SkillCatalog | undefined;
+    try {
+      if (connected) skills = await this.#readAvailableSkills(rootPath);
+    } catch {
+      // Continue showing the project when the provider cannot report its skills.
+    }
+    if (request !== this.#skillRequest || generation !== this.#watchGeneration || rootPath !== this.#rootPath || !this.#snapshot) return;
+    const key = skills && JSON.stringify(skills.map(({ id, name, description }) => [id, name, description]));
+    if (skills && key === this.#catalogKey) return;
+    this.#skillAbort?.abort();
+    this.#skillAbort = undefined;
+    this.#catalogKey = key;
+    this.#skills = skills;
+    this.#snapshot.availableSkills = skills;
+    this.#emit();
+    if (skills?.length && this.#initialized && this.#enrichSkills) {
+      const controller = new AbortController();
+      this.#skillAbort = controller;
+      void this.#publishSkillCues(rootPath, skills, controller);
+    }
+  }
+
+  async #publishSkillCues(rootPath: string, catalog: SkillCatalog, controller: AbortController): Promise<void> {
+    try {
+      for await (const enhanced of this.#enrichSkills!(rootPath, catalog, controller.signal)) {
+        if (controller.signal.aborted || !this.#snapshot) return;
+        this.#skills = enhanced;
+        this.#snapshot.availableSkills = enhanced;
+        this.#emit();
+      }
+    } catch {
+      // The installed catalog remains usable while background inference is unavailable.
+    } finally {
+      if (this.#skillAbort === controller) this.#skillAbort = undefined;
+    }
+  }
+
+  #resetSkills(): void {
+    this.#initialized = false;
+    this.#skillAbort?.abort();
+    this.#skillAbort = undefined;
+    this.#catalogKey = undefined;
+    this.#skills = undefined;
+  }
+
   async refresh(): Promise<OrquestaUiSnapshot> {
     const refresh = (async () => {
       if (!this.#rootPath || !this.#snapshot) throw new Error('No Orquesta repository is selected');
+      const generation = this.#watchGeneration;
+      const current = this.#snapshot;
+      let next: OrquestaUiSnapshot;
       try {
-        this.#snapshot = await this.#projectSnapshot(this.#rootPath, this.#projectId);
-        if (this.#watchers.length) this.#snapshot.project.repositoryDisplayState = 'watching';
+        next = await this.#projectSnapshot(this.#rootPath, this.#projectId);
+        if (this.#watchers.length) next.project.repositoryDisplayState = 'watching';
       } catch (error) {
-        this.#snapshot = offlineSnapshot(this.#snapshot, error instanceof Error ? error.message : String(error));
+        next = offlineSnapshot(current, error instanceof Error ? error.message : String(error));
       }
+      if (generation !== this.#watchGeneration) return structuredClone(this.#snapshot ?? current);
+      this.#snapshot = next;
+      if (this.#inventory) this.#snapshot.projectMap = { activities: [], ...next.projectMap, ...this.#inventory };
+      this.#snapshot.availableSkills = this.#skills;
       this.#emit();
       return structuredClone(this.#snapshot);
     })();
@@ -154,17 +293,38 @@ export class RepositoryRuntime {
     }
   }
 
-  async stop(): Promise<void> {
+  async stop({ keepSubscriptions = false } = {}): Promise<void> {
     this.#watchGeneration += 1;
+    this.#resetSkills();
+    this.#resetInventory();
     this.#clearRefreshTimer();
     this.#closeWatchers();
     await Promise.allSettled([
       ...this.#activeRefreshes
     ]);
-    this.#listeners.clear();
+    if (!keepSubscriptions) this.#listeners.clear();
     this.#projectId = null;
     this.#rootPath = null;
     this.#snapshot = null;
+    this.#skills = undefined;
+  }
+
+  #watchProjectFiles(rootPath: string, generation: number): void {
+    if (!this.#readProjectFiles || (process.platform !== 'win32' && process.platform !== 'darwin')) return;
+    try {
+      this.#inventoryWatcher = this.#watchDirectory(rootPath, (changedPath, event) => {
+        if (generation !== this.#watchGeneration || (changedPath && event === 'change')) return;
+        const parents = changedPath?.split(/[\\/]/u).slice(0, -1) ?? [];
+        if (!parents.some(isGeneratedDirectoryName)) this.scheduleProjectFiles(this.#debounceMs);
+      }, () => {
+        if (generation !== this.#watchGeneration) return;
+        this.#inventoryWatcher?.close();
+        this.#inventoryWatcher = null;
+        this.scheduleProjectFiles();
+      }, { recursive: true });
+    } catch {
+      // Network volumes can lack notifications. Map opens and completed turns still refresh the inventory.
+    }
   }
 
   #startWatching(rootPath: string, watchGeneration: number): boolean {
@@ -187,6 +347,7 @@ export class RepositoryRuntime {
     if (!this.#snapshot || watchGeneration !== this.#watchGeneration) return;
     this.#watchGeneration += 1;
     this.#closeWatchers();
+    if (this.#rootPath) this.#watchProjectFiles(this.#rootPath, this.#watchGeneration);
     this.#snapshot = structuredClone(this.#snapshot);
     this.#snapshot.project.repositoryDisplayState = 'snapshot';
     this.#snapshot.project.connectionLabel = `Watcher stopped · ${error.message.slice(0, 160)}`;
@@ -214,6 +375,8 @@ export class RepositoryRuntime {
   #closeWatchers(): void {
     for (const watcher of this.#watchers) watcher.close();
     this.#watchers = [];
+    this.#inventoryWatcher?.close();
+    this.#inventoryWatcher = null;
   }
 
   #emit(): void {

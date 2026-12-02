@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -34,6 +35,8 @@ import type { ApplicationState } from '../../application/state';
 import { UserMessageError, userMessage } from '../../application/user-message';
 import { userMessageCopy } from '../../presentation/user-copy';
 import { VoiceCaptureController, type VoiceCaptureHandle } from './voice-capture';
+import { LucaSchedulingSuggestion } from './LucaSchedulingSuggestion';
+import { attachSkillToDraft, createLucaSkillMatcher } from './luca-scheduling';
 import {
   ATTACHMENT_PICKER_ACCEPT,
   fitsMessageTextPolicy,
@@ -89,11 +92,14 @@ export function Composer({
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [openComposerMenu, setOpenComposerMenu] = useState<'access' | 'runtime' | null>(null);
   const [runtimeSubmenu, setRuntimeSubmenu] = useState<'model' | 'effort' | 'speed' | null>(null);
+  const [dismissedSuggestionKey, setDismissedSuggestionKey] = useState<string | null>(null);
+  const [isComposing, setIsComposing] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composerControlsRef = useRef<HTMLDivElement>(null);
   const runtimeSubmenuCloseTimerRef = useRef<number | null>(null);
   const voiceHandleRef = useRef<VoiceCaptureHandle | null>(null);
   const composingRef = useRef(false);
+  const draftRef = useRef<HTMLTextAreaElement>(null);
   const previewGeneration = useRef(0);
   const previewUrls = useRef(new Map<string, string>());
   const attachmentKey = state.attachments
@@ -146,6 +152,27 @@ export function Composer({
     ? compactModelLabel(selectedModel.displayName)
     : state.runtimeModelsLoading ? (locale === 'ja' ? '読込中' : 'Loading') : (locale === 'ja' ? 'モデル' : 'Model');
   const effortLabel = reasoningEffortLabel(state.composerReasoningEffort, locale);
+  const catalog = state.snapshot?.availableSkills;
+  const matchSkill = useMemo(() => createLucaSkillMatcher(catalog ?? []), [catalog]);
+  const suggestedSkill = useMemo(() => isComposing ? null : matchSkill(state.draft), [isComposing, matchSkill, state.draft]);
+  const suggestionKey = suggestedSkill && agent ? JSON.stringify([projectId, agent.id, suggestedSkill.id]) : null;
+  const hasDraft = Boolean(state.draft.trim());
+  useEffect(() => { if (!hasDraft) setDismissedSuggestionKey(null); }, [hasDraft]);
+  const visibleSuggestion = suggestedSkill
+    && fitsMessageTextPolicy(attachSkillToDraft(state.draft, suggestedSkill))
+    && suggestionKey !== dismissedSuggestionKey ? suggestedSkill : null;
+  const applySuggestedSkill = () => {
+    if (!visibleSuggestion) return;
+    const selectionStart = draftRef.current?.selectionStart ?? state.draft.length;
+    const selectionEnd = draftRef.current?.selectionEnd ?? selectionStart;
+    const next = attachSkillToDraft(state.draft, visibleSuggestion);
+    const prefixLength = next.length - state.draft.length;
+    store.setDraft(next);
+    window.requestAnimationFrame(() => {
+      draftRef.current?.focus();
+      draftRef.current?.setSelectionRange(selectionStart + prefixLength, selectionEnd + prefixLength);
+    });
+  };
   const cancelRuntimeSubmenuClose = () => {
     if (runtimeSubmenuCloseTimerRef.current === null) return;
     window.clearTimeout(runtimeSubmenuCloseTimerRef.current);
@@ -502,12 +529,13 @@ export function Composer({
         <label className="sr-only" htmlFor="command-draft">{locale === 'ja' ? 'エージェントへの指示' : 'Instruction to agent'}</label>
         <textarea
           id="command-draft"
+          ref={draftRef}
           value={state.draft}
           onChange={(event) => {
             if (fitsMessageTextPolicy(event.target.value)) store.setDraft(event.target.value);
           }}
-          onCompositionStart={() => { composingRef.current = true; }}
-          onCompositionEnd={() => { composingRef.current = false; }}
+          onCompositionStart={() => { composingRef.current = true; setIsComposing(true); }}
+          onCompositionEnd={() => { composingRef.current = false; setIsComposing(false); }}
           onKeyDown={onKeyDown}
           placeholder={projectPreparing
             ? (locale === 'ja' ? 'プロジェクトを準備しています…' : 'Preparing the project…')
@@ -520,6 +548,12 @@ export function Composer({
           maxLength={MESSAGE_TEXT_MAX_LENGTH_HINT}
           disabled={transitionLocked}
         />
+        {visibleSuggestion && <LucaSchedulingSuggestion
+          skill={visibleSuggestion}
+          locale={locale}
+          onApply={applySuggestedSkill}
+          onDismiss={() => setDismissedSuggestionKey(suggestionKey)}
+        />}
         <div className="composer-action-row" ref={composerControlsRef}>
           <div className="composer-control composer-access-control">
             <button

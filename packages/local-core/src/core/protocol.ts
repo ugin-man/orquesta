@@ -1,6 +1,9 @@
 import type { ConversationPage, RuntimeInfoUi } from '../contracts/bridge';
 import { type AttentionUiItem, type InspectionKind, type InspectionTargetUi, type OrquestaUiSnapshot } from '../contracts/orquesta-ui';
 import type { WorkflowCatalog, WorkflowCheck } from './workflow-store';
+import type { AssistantContextView, AssistantRequestItem, AssistantRequestUpdate, ConversationRoleId, AssignmentPlanningStart } from '../contracts/p3-assistant';
+import { isP3Specialist } from '../contracts/p3-assistant';
+import business from '@orquesta/business-orchestrator';
 import {
   ATTACHMENTS_PER_DISPATCH,
   ATTACHMENT_SOURCE_BYTES_PER_TURN,
@@ -247,13 +250,21 @@ export interface WorkflowResultReadRequest {
   attemptId: string;
 }
 
+export type AssistantCoreRequest = { correlationId: string; projectId: string; rootPath: string } & (
+  | { type: 'assistant.context.read' | 'assistant.initialize'; targetAgentId?: ConversationRoleId }
+  | { type: 'assistant.requests.read' }
+  | { type: 'assistant.context.save'; targetAgentId?: ConversationRoleId; text: string; expectedRevision: string | null }
+  | { type: 'assistant.requests.update'; update: AssistantRequestUpdate }
+  | { type: 'assistant.planning.start'; input: AssignmentPlanningStart }
+);
+
 export type CoreDispatchRequest = RuntimeSendRequest | RuntimeDispatchReconcileRequest | RuntimeTurnInterruptRequest | RuntimeTurnSteerRequest | RuntimeConversationRequest | RuntimeInfoRequest
   | ProjectBootstrapRequest
   | RepositorySelectRequest | RepositorySnapshotRequest
   | RuntimeApprovalRespondRequest
   | InspectionStartRequest | InspectionCancelRequest
   | WorkflowCatalogReadRequest | WorkflowDefinitionSaveRequest | WorkflowBatchStartRequest | WorkflowBatchCancelRequest | WorkflowResultReadRequest
-  | BusinessWorkOrdersReadRequest;
+  | BusinessWorkOrdersReadRequest | AssistantCoreRequest;
 
 export type CoreRequest =
   | { type: 'core.shutdown' }
@@ -274,9 +285,11 @@ export type CoreRequest =
   | WorkflowBatchStartRequest
   | WorkflowBatchCancelRequest
   | WorkflowResultReadRequest
-  | BusinessWorkOrdersReadRequest;
+  | BusinessWorkOrdersReadRequest | AssistantCoreRequest;
 
 export type CoreEvent =
+  | { type: 'assistant.context.result'; correlationId: string; context: AssistantContextView }
+  | { type: 'assistant.requests.result'; correlationId: string; requests: AssistantRequestItem[] }
   | { type: 'core.ready'; version: 1 }
   | { type: 'runtime.dispatch.accepted'; correlationId: string; threadId: string; turnId: string; modelEvidence: RuntimeModelEvidence }
   | { type: 'runtime.turn.interrupt.accepted'; correlationId: string; targetAgentId: string; threadId: string; turnId: string }
@@ -602,7 +615,30 @@ function isBoundedUtf8Text(value: unknown, maximumBytes: number): value is strin
 export function isCoreRequest(value: unknown): value is CoreRequest {
   if (!isRecord(value)) return false;
   if (value.type === 'core.shutdown') return true;
+  if (typeof value.type === 'string' && value.type.startsWith('assistant.')) {
+    if (!isCorrelationId(value.correlationId) || !isSafeId(value.projectId) || !isBoundedText(value.rootPath, 32_768)) return false;
+    const base = ['type', 'correlationId', 'projectId', 'rootPath'];
+    if ('targetAgentId' in value && (typeof value.targetAgentId !== 'string' || (!['p3-assistant', 'p3-coordinator'].includes(value.targetAgentId) && !isP3Specialist(value.targetAgentId)))) return false;
+    if (value.type === 'assistant.requests.read') return hasOnlyKeys(value, base);
+    if (['assistant.initialize', 'assistant.context.read'].includes(value.type)) return hasOnlyKeys(value, [...base, 'targetAgentId']);
+    if (value.type === 'assistant.context.save') return hasOnlyKeys(value, [...base, 'targetAgentId', 'text', 'expectedRevision'])
+      && typeof value.text === 'string' && !value.text.includes('\0') && Buffer.byteLength(value.text) <= 65_536
+      && (value.expectedRevision === null || typeof value.expectedRevision === 'string' && /^[a-f0-9]{64}$/.test(value.expectedRevision));
+    if (value.type === 'assistant.planning.start' && hasOnlyKeys(value, [...base, 'input']) && isRecord(value.input)) {
+      const input = value.input;
+      return Object.keys(input).length === 5 && hasOnlyKeys(input, ['requestId', 'expectedRevision', 'retryOf', 'requestedModel', 'effort'])
+        && typeof input.requestId === 'string' && /^REQ-[a-f0-9]{24}$/.test(input.requestId)
+        && Number.isSafeInteger(input.expectedRevision) && (input.expectedRevision as number) > 0
+        && (input.retryOf === null || typeof input.retryOf === 'string' && /^PLAN-[a-f0-9]{24}$/.test(input.retryOf))
+        && [input.requestedModel, input.effort].every(part => part === null || typeof part === 'string' && part.trim().length > 0 && part.length <= 256 && !part.includes('\0'));
+    }
+    if (value.type === 'assistant.requests.update' && hasOnlyKeys(value, [...base, 'update'])) {
+      try { (business as { validateRequestUpdate(input: unknown): unknown }).validateRequestUpdate(value.update); return true; } catch { return false; }
+    }
+    return false;
+  }
   if (value.type === 'runtime.send') {
+    if ('prepareConversation' in value || 'nativeAgentPolicy' in value || 'onThreadReady' in value) return false;
     const hasDispatchIdentity = value.messageId !== undefined || value.actionFingerprint !== undefined
       || value.selectedContextIds !== undefined;
     const validDispatchIdentity = !hasDispatchIdentity || (
@@ -732,6 +768,8 @@ export function isCoreRequest(value: unknown): value is CoreRequest {
 
 export function isCoreEvent(value: unknown): value is CoreEvent {
   if (!isRecord(value)) return false;
+  if (value.type === 'assistant.context.result') return isCorrelationId(value.correlationId) && isRecord(value.context);
+  if (value.type === 'assistant.requests.result') return isCorrelationId(value.correlationId) && Array.isArray(value.requests);
   if (value.type === 'core.ready') return value.version === 1;
   if (value.type === 'runtime.dispatch.accepted') {
     return isCorrelationId(value.correlationId) && isSafeId(value.threadId) && isSafeId(value.turnId)

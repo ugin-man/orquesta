@@ -13,7 +13,7 @@ const { FakeAppServerProcess } = require("../fixtures/fake-app-server");
 
 function makeThread(id) {
   return {
-    cliVersion: "0.144.5",
+    cliVersion: "0.153.3",
     createdAt: 1,
     cwd: "C:\\repo",
     ephemeral: false,
@@ -60,11 +60,11 @@ function dynamicToolHandler(overrides = {}) {
 function bundledRuntime(executablePath = "C:\\runtime\\codex.exe") {
   return {
     sdk_package: "@openai/codex-sdk",
-    sdk_version: "0.144.5",
+    sdk_version: "0.153.3",
     codex_package: "@openai/codex",
-    codex_version: "0.144.5",
+    codex_version: "0.153.3",
     runtime_package: "@openai/codex-win32-x64",
-    runtime_package_version: "0.144.5-win32-x64",
+    runtime_package_version: "0.153.3-win32-x64",
     target_triple: "x86_64-pc-windows-msvc",
     executable_path: executablePath
   };
@@ -79,7 +79,7 @@ function attachSuccessfulServer(process) {
           codexHome: "C:\\codex-home",
           platformFamily: "windows",
           platformOs: "windows",
-          userAgent: "codex-cli/0.144.5"
+          userAgent: "codex-cli/0.153.3"
         }
       });
     } else if (message.method === "thread/start") {
@@ -186,7 +186,7 @@ function attachTurnServer(process, onTurnStart) {
           codexHome: "C:\\codex-home",
           platformFamily: "windows",
           platformOs: "windows",
-          userAgent: "codex-cli/0.144.5"
+          userAgent: "codex-cli/0.153.3"
         }
       });
     } else if (message.method === "thread/start") {
@@ -240,6 +240,59 @@ test("allows bounded large thread resume responses needed by long-lived projects
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(configuredMaxLineBytes, APP_SERVER_MAX_LINE_BYTES);
   assert.equal(APP_SERVER_MAX_LINE_BYTES, 64 * 1024 * 1024);
+});
+
+
+function agentCompletion(threadId, turnId, text, phase = null) {
+  return {
+    method: "item/completed",
+    params: { threadId, turnId, completedAtMs: 1, item: { id: "agent-item", type: "agentMessage", text, phase, memoryCitation: null } }
+  };
+}
+
+function terminalTurn(threadId, turnId, status = "completed") {
+  return { method: "turn/completed", params: { threadId, turn: makeTurn(turnId, status) } };
+}
+
+test("returns early final text to the matching opt-in caller without exposing it on events", async () => {
+  const process = new FakeAppServerProcess();
+  const events = [];
+  const diagnostics = [];
+  const notifications = [];
+  attachTurnServer(process, ({ id }) => {
+    process.sendRaw([
+      agentCompletion("thread-1", "forged", "another turn private", "final_answer"),
+      agentCompletion("other-thread", "turn-1", "another thread private", "final_answer"),
+      agentCompletion("thread-1", "turn-1", "commentary private", "commentary"),
+      agentCompletion("thread-1", "turn-1", "final answer private", "final_answer"),
+      agentCompletion("thread-1", "turn-1", "legacy text private"),
+      terminalTurn("thread-1", "turn-1"),
+      { id, result: { turn: makeTurn("turn-1") } },
+      terminalTurn("thread-1", "turn-1")
+    ].map(JSON.stringify).join("\n") + "\n");
+  });
+  const adapter = createAppServerAdapter({
+    resolveRuntime: () => bundledRuntime(),
+    spawnProcess: () => process,
+    onDiagnostic: (diagnostic) => diagnostics.push(diagnostic)
+  });
+  await adapter.subscribeEvents({ correlationId: "events", listener: (event) => events.push(event) });
+  await adapter.createThread({ correlationId: "create" });
+  const receipt = await adapter.startTurn({
+    correlationId: "dispatch", threadId: "thread-1", input: [],
+    onFinalResponse: async (response) => {
+      notifications.push(response);
+      throw new Error(response.text);
+    }
+  });
+  assert.equal(receipt.ok, true, receipt.error?.message);
+  await new Promise(setImmediate);
+  assert.deepEqual(notifications, [{ status: "completed", text: "final answer private" }]);
+  assert.equal(events.filter((event) => event.type === "turn_completed").length, 1);
+  assert.equal(JSON.stringify(events).includes("private"), false);
+  assert.equal(JSON.stringify(diagnostics).includes("private"), false);
+  assert.equal(Object.hasOwn(process.clientMessages.find(({ method }) => method === "turn/start").params, "onFinalResponse"), false);
+  assert.equal((await adapter.createThread({ correlationId: "still-connected" })).ok, true);
 });
 
 test("spawns App Server without a shell and initializes exactly once before thread requests", async () => {
@@ -349,7 +402,7 @@ test("returns the applied inspection runtime profile from thread start", async (
           codexHome: "C:\\codex-home",
           platformFamily: "windows",
           platformOs: "windows",
-          userAgent: "codex-cli/0.144.5"
+          userAgent: "codex-cli/0.153.3"
         }
       });
     } else if (message.method === "thread/start") {
@@ -511,11 +564,11 @@ test("reports non-secret pinned runtime metadata without probing unless explicit
   assert.equal(unprobed.ok, true);
   assert.equal(unprobed.operation, "runtimeInfo");
   assert.equal(unprobed.sdk_package, "@openai/codex-sdk");
-  assert.equal(unprobed.sdk_version, "0.144.5");
+  assert.equal(unprobed.sdk_version, "0.153.3");
   assert.equal(unprobed.codex_package, "@openai/codex");
-  assert.equal(unprobed.codex_version, "0.144.5");
+  assert.equal(unprobed.codex_version, "0.153.3");
   assert.equal(unprobed.runtime_package, "@openai/codex-win32-x64");
-  assert.equal(unprobed.runtime_package_version, "0.144.5-win32-x64");
+  assert.equal(unprobed.runtime_package_version, "0.153.3-win32-x64");
   assert.equal(unprobed.target_triple, "x86_64-pc-windows-msvc");
   assert.equal(unprobed.platform_family, null);
   assert.equal(unprobed.platform_os, null);
@@ -530,7 +583,7 @@ test("reports non-secret pinned runtime metadata without probing unless explicit
   assert.equal(spawnCalls.length, 1);
   assert.equal(probed.platform_family, "windows");
   assert.equal(probed.platform_os, "windows");
-  assert.equal(probed.user_agent, "codex-cli/0.144.5");
+  assert.equal(probed.user_agent, "codex-cli/0.153.3");
   assert.match(probed.provider_connection_id, /^provider_/u);
   assert.equal(probed.models[0].id, "gpt-5.6-sol");
   assert.deepEqual(probed.models[0].supportedReasoningEfforts, [
@@ -538,6 +591,30 @@ test("reports non-secret pinned runtime metadata without probing unless explicit
     { effort: "xhigh", description: "Maximum practical reasoning." }
   ]);
   assert.equal(JSON.stringify(probed).includes("C:\\codex-home"), false);
+});
+
+test("runtime tool inventory exposes server names only, never configuration secrets", async () => {
+  const process = new FakeAppServerProcess();
+  attachSuccessfulServer(process);
+  process.on('clientMessage', message => {
+    if (message.method === 'config/read') process.send({ id: message.id, result: {
+      config: { mcp_servers: { private: { url: 'https://secret.example.test', bearer_token: 'DO_NOT_EXPOSE' } } }, origins: {},
+    } });
+    if (message.method === 'skills/list') process.send({ id: message.id, result: { data: [{ cwd: 'C:\\repo', errors: [], skills: [
+      { path: 'C:\\global\\skills\\operator\\SKILL.md', enabled: true },
+      { path: 'C:\\repo\\.agents\\skills\\local\\SKILL.md', enabled: true },
+      { path: 'C:\\repo\\.agents\\skills\\disabled\\SKILL.md', enabled: false },
+    ] }] } });
+  });
+  const adapter = createAppServerAdapter({ resolveRuntime: () => bundledRuntime(), spawnProcess: () => process });
+  const result = await adapter.runtimeInfo({ correlationId: 'tool-config', includeToolConfiguration: true, cwd: 'C:\\repo' });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.mcp_server_names, ['private']);
+  assert.deepEqual(result.conversation_disabled_skill_paths, ['C:\\global\\skills\\operator\\SKILL.md', 'C:\\repo\\.agents\\skills\\disabled\\SKILL.md']);
+  assert.equal(process.clientMessages.some(message => message.method === 'skills/config/write'), false);
+  assert(!JSON.stringify(result).includes('DO_NOT_EXPOSE'));
+  assert(!JSON.stringify(result).includes('secret.example'));
+  await adapter.shutdown({ correlationId: 'shutdown-config' });
 });
 
 test("shutdown completes without resolving or spawning a runtime when never started", async () => {
@@ -609,7 +686,7 @@ test("does not replay a failed operation and starts the next operation on a fres
                 codexHome: "C:\\codex-home",
                 platformFamily: "windows",
                 platformOs: "windows",
-                userAgent: "codex-cli/0.144.5"
+                userAgent: "codex-cli/0.153.3"
               }
             });
           } else if (message.method === "thread/start") {
@@ -1237,7 +1314,7 @@ test("fails closed when a response does not satisfy the pinned schema", async ()
           codexHome: "C:\\codex-home",
           platformFamily: "windows",
           platformOs: "windows",
-          userAgent: "codex-cli/0.144.5"
+          userAgent: "codex-cli/0.153.3"
         }
       });
     } else if (message.method === "thread/start") {
@@ -1301,6 +1378,33 @@ test("rejects a dynamic tool preflight before turn/start is written and permits 
   });
   assert.equal(accepted.ok, true);
   assert.equal(process.clientMessages.filter((message) => message.method === "turn/start").length, 1);
+});
+
+test("passes a host-selected tool list to the exact turn without serializing host authority to Provider", async () => {
+  const { adapter, process } = createHarness();
+  await adapter.createThread({ correlationId: "custom-thread", params: {} });
+  let calls = 0;
+  const accepted = await adapter.startTurn({ correlationId: "custom-turn", threadId: "thread-1",
+    input: [{ type: "text", text: "test" }], dynamicToolNames: ["orquesta_operation_get"],
+    dynamicToolHandlerFactory: () => dynamicToolHandler({ handle: async () => {
+      calls++;
+      return { response: { success: true, contentItems: [{ type: "inputText", text: "completed" }] } };
+    } }) });
+  assert.equal(accepted.ok, true);
+  const request = process.clientMessages.find(message => message.method === "turn/start");
+  assert.equal(Object.hasOwn(request.params, "dynamicToolNames"), false);
+  for (const [id, tool, threadId] of [["allowed", "orquesta_operation_get", "thread-1"],
+    ["unselected", "orquesta_operation_start", "thread-1"], ["wrong-thread", "orquesta_operation_get", "other"]]) {
+    const message = dynamicToolCall(id, threadId, accepted.turn_id);
+    message.params.tool = tool;
+    process.send(message);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(process.clientMessages.find(message => message.id === "allowed" && !message.method).result.success, true);
+  assert.equal(process.clientMessages.find(message => message.id === "unselected" && !message.method).result.success, false);
+  await adapter.shutdown({ correlationId: "custom-stop" });
 });
 
 test("returns an exact accepted receipt when dynamic handler commit fails after Provider acceptance", async () => {

@@ -837,6 +837,12 @@ function sessionBindingLifecycleErrors(session, basePath) {
   const provenance = [session.provisioning_request_id, session.placement_intent_id, session.task_id];
   const hasPlacementProvenance = provenance.every((item) => typeof item === "string");
   const hasNoPlacementProvenance = provenance.every((item) => item === null);
+  // P3's user-facing assistant is admitted by the host at thread creation.
+  // It is not placed to execute a task and must not fabricate a handoff turn.
+  const initialAssistantConversation = session.session_generation === 1
+    && ((session.agent_id === 'p3-assistant' && session.profile_id === 'p3:assistant:v1')
+      || (session.agent_id === 'p3-coordinator' && session.profile_id === 'p3:coordinator:v1'))
+    && hasNoPlacementProvenance;
   if (!hasPlacementProvenance && !hasNoPlacementProvenance) {
     errors.push(schemaError(basePath, "session_binding_placement_provenance_partial", "placement request, intent, and task provenance must be all present or all null"));
   }
@@ -848,13 +854,16 @@ function sessionBindingLifecycleErrors(session, basePath) {
       errors.push(schemaError(basePath, "session_binding_foundation_identity", "reserved foundation agents require their exact foundation profile and cannot claim placement provenance"));
     } else if (!reservedFoundation && claimsFoundationNamespace) {
       errors.push(schemaError(`${basePath}.profile_id`, "session_binding_foundation_namespace", "foundation profile namespace is reserved for canonical foundation agents"));
-    } else if (!reservedFoundation && !hasPlacementProvenance) {
+    } else if (!reservedFoundation && !initialAssistantConversation && !hasPlacementProvenance) {
       errors.push(schemaError(basePath, "session_binding_placement_provenance_required", "nonfoundation initial bindings require exact placement provenance"));
+    }
+    if ((['p3-assistant', 'p3-coordinator'].includes(session.agent_id) || /^p3:(assistant|coordinator):/.test(session.profile_id)) && !initialAssistantConversation) {
+      errors.push(schemaError(basePath, 'session_binding_assistant_identity', 'the assistant conversation profile cannot claim placement provenance or another identity'));
     }
   }
 
   const hasAcceptedEvidence = typeof session.thread_id === "string"
-    && typeof session.handoff_turn_id === "string"
+    && (typeof session.handoff_turn_id === "string" || initialAssistantConversation && session.handoff_turn_id === null)
     && isValidUtcTimestamp(session.accepted_at);
   if (lifecycle.acceptedEvidence && !hasAcceptedEvidence) {
     errors.push(schemaError(basePath, "session_binding_accepted_evidence", "accepted lifecycle requires thread_id, handoff_turn_id, and a valid accepted_at timestamp"));

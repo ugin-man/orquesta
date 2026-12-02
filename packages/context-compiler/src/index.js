@@ -25,6 +25,7 @@ const {
 } = require("./v2");
 
 module.exports = {
+  ...require("./conversation"),
   buildSourceCatalogV2,
   buildProjectMapV2,
   compareColdAndSteadyContextCosts,

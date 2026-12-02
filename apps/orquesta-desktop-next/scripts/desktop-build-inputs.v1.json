@@ -26,10 +26,12 @@
     "orquesta/scripts/desktop-release-attestation.js",
     "packages/business-orchestrator/package.json",
     "packages/codex-adapter/package.json",
+    "packages/context-compiler/package.json",
     "packages/contracts/package.json",
     "packages/event-store/package.json",
     "packages/execution-kernel/package.json",
-    "packages/local-core/package.json"
+    "packages/local-core/package.json",
+    "packages/project-structure/package.json"
   ],
   "directories": [
     "apps/orquesta-desktop-next/public",
@@ -42,6 +44,7 @@
     "packages/business-orchestrator/src",
     "packages/codex-adapter/protocol",
     "packages/codex-adapter/src",
+    "packages/context-compiler/src",
     "packages/contracts/desktop",
     "packages/contracts/generated",
     "packages/contracts/schemas",
@@ -49,6 +52,7 @@
     "packages/contracts/src",
     "packages/event-store/src",
     "packages/execution-kernel/src",
-    "packages/local-core/src"
+    "packages/local-core/src",
+    "packages/project-structure/src"
   ]
 }

@@ -20,12 +20,15 @@ import { ProjectWriterLease } from './project-writer-lease';
 import { InspectionRunController } from './inspection-run-controller';
 import { WorkflowRunController } from './workflow-run-controller';
 import type { RuntimeApprovalRequest } from './protocol';
+import { SessionBindingStore } from './session-binding-store';
+import { RepositoryRuntime } from './repository-runtime';
 
 const roots: string[] = [];
 const PRODUCT_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -402,6 +405,107 @@ describe('rootless project bootstrap cutover', () => {
 });
 
 describe('project message delivery storage activation', () => {
+  test('project bootstrap publishes an automatic assistant before ready, with repeat calls staying no-write', async () => {
+    const root = await runtimeProject();
+    vi.stubEnv('ORQUESTA_NEXT_RUNTIME_DIST', path.join(PRODUCT_ROOT, 'apps/orquesta-desktop-next/runtime-dist'));
+    const events: Array<Record<string, unknown>> = [];
+    let inbound!: (message: unknown) => void;
+    const runtime = {
+      subscribe: vi.fn(), subscribeApprovals: vi.fn(), subscribeApprovalExpirations: vi.fn(),
+      selectAttachmentAuthority: vi.fn(), clearAttachmentAuthority: vi.fn(), shutdown: vi.fn(),
+      listProjectThreads: vi.fn(async () => []),
+      migrateMessageDeliveryStorage: vi.fn(migrateLegacyMessageLedger),
+      sendMessage: vi.fn(async ({ targetAgentId }: { targetAgentId: string }) => ({
+        threadId: `thread-${targetAgentId}`, turnId: `turn-${targetAgentId}`,
+      })),
+      readTurnStatus: vi.fn(async () => 'completed'),
+      listConversation: vi.fn(async ({ targetAgentId }: { targetAgentId: string }) => ({ items: [{
+        id: `receipt-${targetAgentId}`, role: 'agent', targetAgentId, authorLabel: targetAgentId,
+        text: `<orquesta_foundation_receipt version="1" agent_id="${targetAgentId}" status="accepted" />`,
+        createdAt: '2026-09-05T00:00:00.000Z', evidenceLabel: 'test', turnId: `turn-${targetAgentId}`,
+      }], nextCursor: null })),
+    } as unknown as DesktopCodexService;
+    runDesktopCore(runtime, { postMessage: event => events.push(event as unknown as Record<string, unknown>), onMessage: listener => { inbound = listener; }, exit: vi.fn() });
+    const request = async (type: string, fields: Record<string, unknown> = {}) => {
+      const correlationId = `auto-assistant-${events.length}`;
+      inbound({ type, correlationId, ...fields });
+      await vi.waitFor(() => expect(events.some(event => event.correlationId === correlationId)).toBe(true), { timeout: 5000 });
+      const result = events.find(event => event.correlationId === correlationId)!;
+      expect(result.type, JSON.stringify(result)).not.toBe('runtime.request.failed');
+      return result;
+    };
+    try {
+      await request('repository.select', { rootPath: root, projectId: 'project-1', attachmentSealedRoot: path.join(root, 'attachments') });
+      expect((await request('project.bootstrap')).result).toMatchObject({ status: 'ready', no_write: false });
+      const snapshot = (await request('repository.get-snapshot')).snapshot as { agents: Array<{ id: string }> };
+      expect(snapshot.agents.filter(agent => agent.id === 'p3-assistant')).toHaveLength(1);
+      expect((await request('project.bootstrap')).result).toMatchObject({ status: 'ready', no_write: true });
+      // Provider responses are fixtures, but activation, writer lease, stores,
+      // snapshots and Core transport above are real. No assistant LLM turn is needed on entry.
+      expect(runtime.sendMessage).toHaveBeenCalledTimes(3);
+      expect(vi.mocked(runtime.sendMessage).mock.calls.some(([input]) => input.targetAgentId === 'p3-assistant')).toBe(false);
+    } finally {
+      inbound({ type: 'core.shutdown' });
+      await vi.waitFor(() => expect(runtime.shutdown).toHaveBeenCalled());
+    }
+  }, 15000);
+
+  test('routes assistant initialization, edits and intake through the selected Core writer', async () => {
+    const root = await runtimeProject();
+    await establishRuntimeBinding({ rootPath: root, projectId: 'project-1', launchContext: { source: 'standalone', callingThreadId: null } });
+    await new SessionBindingStore().initializeFresh({ rootPath: root, projectId: 'project-1' });
+    // Only activation is stubbed: the conversation files, CAS, intake journal,
+    // SessionBinding and Core request/response protocol below are real.
+    vi.spyOn(ProjectWriterLease.prototype, 'runSelected').mockImplementation(async operation => operation({ rootPath: root, projectId: 'project-1' } as never));
+    vi.spyOn(ProjectWriterLease.prototype, 'run').mockImplementation(async (rootPath, projectId, operation) => {
+      expect(rootPath).toBe(root); expect(projectId).toBe('project-1'); return operation(root);
+    });
+    vi.spyOn(RepositoryRuntime.prototype, 'refresh').mockResolvedValue(undefined as never);
+    const events: Array<Record<string, unknown>> = [];
+    let inbound!: (message: unknown) => void;
+    const runtime = { subscribe: vi.fn(), subscribeApprovals: vi.fn(), subscribeApprovalExpirations: vi.fn(),
+      clearAttachmentAuthority: vi.fn(), shutdown: vi.fn(),
+      sendMessage: vi.fn(async input => {
+        expect(input.targetAgentId).toBe('p3-assistant');
+        expect(input.threadId).toBeNull();
+        const prepared = await input.prepareConversation('a'.repeat(64));
+        expect(prepared.instructions).toContain('結論から話す');
+        await input.onThreadReady('assistant-core-thread');
+        await prepared.applied('assistant-core-thread', 'assistant-core-turn');
+        return { threadId: 'assistant-core-thread', turnId: 'assistant-core-turn' };
+      }) } as unknown as DesktopCodexService;
+    runDesktopCore(runtime, { postMessage: event => events.push(event as unknown as Record<string, unknown>), onMessage: listener => { inbound = listener; }, exit: vi.fn() });
+    const request = async (type: string, fields: Record<string, unknown> = {}) => {
+      const correlationId = `p3-${events.length}`;
+      inbound({ type, correlationId, rootPath: root, projectId: 'project-1', ...fields });
+      await vi.waitFor(() => expect(events.some(event => event.correlationId === correlationId)).toBe(true));
+      const result = events.find(event => event.correlationId === correlationId)!;
+      expect(result.type, JSON.stringify(result)).not.toBe('runtime.request.failed');
+      return result;
+    };
+    try {
+      const initial = await request('assistant.initialize');
+      const revision = (initial.context as { savedRevision: string }).savedRevision;
+      await request('assistant.context.save', { text: '結論から話す', expectedRevision: revision });
+      const context = await request('assistant.context.read');
+      expect(context.context).toMatchObject({ instructions: { text: '結論から話す' }, applicationState: 'not_started' });
+      expect((await request('assistant.requests.read')).requests).toEqual([]);
+      const intake = await request('assistant.requests.update', { update: {
+        operationId: 'request-ui-1', requestId: null, expectedRevision: 0, status: 'draft',
+        title: 'ヘッダー', scope: '重複名のみ', decisions: '', openQuestions: '色は未決', targetFlow: '', authorizationQuote: null,
+      } });
+      expect(intake.requests).toEqual([expect.objectContaining({ status: 'draft', executionState: 'not_dispatched' })]);
+      await request('runtime.send', { targetAgentId: 'p3-assistant', threadId: null, text: '相談です', attachments: [], selectedContextIds: [],
+        messageId: 'assistant-core-message', actionFingerprint: 'a'.repeat(64) });
+      expect(runtime.sendMessage).toHaveBeenCalledOnce();
+      const applied = await request('assistant.context.read');
+      expect(applied.context).toMatchObject({ applicationState: 'applied' });
+    } finally {
+      inbound({ type: 'core.shutdown' });
+      await vi.waitFor(() => expect(runtime.shutdown).toHaveBeenCalled());
+    }
+  });
+
   test('migrates a normal legacy ledger idempotently and leaves it immediately writable', async () => {
     const root = await runtimeProject();
     const legacyPath = path.join(root, '.orquesta', 'state', 'messages.jsonl');

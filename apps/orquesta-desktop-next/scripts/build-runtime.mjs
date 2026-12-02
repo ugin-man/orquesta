@@ -239,9 +239,9 @@ export async function buildDesktopRuntime() {
     await stageDesktopOperationAssets({ productRoot: sourceProductRoot, runtimeOut: out });
 
     const pinnedCodexPackages = [
-    { directory: 'codex-sdk', name: '@openai/codex-sdk', version: '0.144.5' },
-    { directory: 'codex', name: '@openai/codex', version: '0.144.5' },
-    { directory: 'codex-win32-x64', name: '@openai/codex', version: '0.144.5-win32-x64' },
+    { directory: 'codex-sdk', name: '@openai/codex-sdk', version: '0.153.3' },
+    { directory: 'codex', name: '@openai/codex', version: '0.153.3' },
+    { directory: 'codex-win32-x64', name: '@openai/codex', version: '0.153.3-win32-x64' },
   ];
     const sourceOpenAi = path.join(appRoot, 'node_modules', '@openai');
     const bundledOpenAi = path.join(codexRuntimeOut, 'node_modules', '@openai');

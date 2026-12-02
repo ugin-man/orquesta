@@ -406,8 +406,23 @@ export interface ProjectStructureUiSnapshot {
   limitation: string | null;
 }
 
+export interface ProjectMapFileUi { path: string; kind: 'file' | 'directory'; testFile?: boolean; }
+export interface ProjectActivityUi {
+  id: string; kind: string; title: string; source: string | null; actor: string | null;
+  evidenceRefs: string[]; links: Array<{ label: string; href: string }>;
+  planStatus: string | null; supersedes: string[]; createdAt: string | null;
+}
+export interface ProjectMapUiSnapshot {
+  files: ProjectMapFileUi[];
+  filesSource?: 'inventory' | 'filesystem';
+  filesPartial?: boolean;
+  activities: ProjectActivityUi[];
+  testFiles: { count: number; evidenceRefs: string[] } | null;
+}
+
 export interface OrquestaUiSnapshot {
   project: ProjectUiModel;
+  availableSkills?: Array<{ id: string; name: string; description: string; enabled: true; cues?: string[] }>;
   participants: ProjectParticipantUiModel[];
   agents: AgentUiModel[];
   tasks: TaskUiModel[];
@@ -417,6 +432,7 @@ export interface OrquestaUiSnapshot {
   recentEvents: RuntimeUiEvent[];
   organization?: OrganizationUiSnapshot;
   projectStructure?: ProjectStructureUiSnapshot;
+  projectMap?: ProjectMapUiSnapshot;
   inspectionTemplates: InspectionTemplateUiModel[];
   inspectionRuns: InspectionRunUiModel[];
 }

@@ -123,6 +123,14 @@ export interface AgentSummary {
   history: AgentHistoryItem[];
 }
 
+export interface EnabledSkillCapability {
+  id: string;
+  name: string;
+  description: string;
+  enabled: true;
+  cues?: string[];
+}
+
 export interface ProjectParticipantSummary {
   id: string;
   displayName: string;
@@ -222,6 +230,7 @@ export interface InspectionRun {
 }
 
 export interface WorkspaceSnapshot {
+  availableSkills?: EnabledSkillCapability[];
   project: ProjectSummary & {
     summary: string;
     nextMilestone: string | null;
@@ -238,6 +247,40 @@ export interface WorkspaceSnapshot {
   phases: PhaseSummary[];
   recentEvents: RuntimeEventSummary[];
   inspectionRuns: InspectionRun[];
+  /** Optional read-only projection supplied by the project-structure/activity-ledger read seam. */
+  projectMap?: ProjectMapReadModel;
+}
+
+export interface ProjectMapFile {
+  path: string;
+  kind: 'file' | 'directory';
+  testFile?: boolean;
+}
+
+export interface ProjectActivityLink {
+  label: string;
+  href: string;
+}
+
+export interface ProjectActivityEntry {
+  id: string;
+  createdAt?: string | null;
+  kind: string;
+  title: string;
+  source: string | null;
+  actor: string | null;
+  evidenceRefs: string[];
+  links: ProjectActivityLink[];
+  planStatus: string | null;
+  supersedes: string[];
+}
+
+export interface ProjectMapReadModel {
+  files: ProjectMapFile[];
+  filesSource?: 'inventory' | 'filesystem';
+  filesPartial?: boolean;
+  activities: ProjectActivityEntry[];
+  testFiles?: { count: number; evidenceRefs: string[] } | null;
 }
 
 export interface ProjectBootstrapResult {
@@ -357,6 +400,9 @@ export interface ConversationMessage {
   createdAt: string;
   evidenceLabel: string | null;
   status?: 'complete' | 'running';
+  threadId?: string;
+  turnId?: string | null;
+  orchestration?: import('../../../../packages/local-core/src/contracts/p3-assistant').OrchestrationConversationItem;
 }
 
 export type ConversationActivityState = 'running' | 'completed' | 'failed' | 'declined' | 'updated' | 'unknown';
@@ -754,3 +800,7 @@ export function sameRendererAuthority(left: RendererAuthority | null, right: Ren
     && left.rendererSessionId === right.rendererSessionId
     && left.rendererGeneration === right.rendererGeneration);
 }
+export type { AssistantContextView, AssistantRequestItem, AssistantRequestUpdate, AssignmentPlanningStart, AssignmentProposal } from '../../../../packages/local-core/src/contracts/p3-assistant';
+export { P3_ASSISTANT_ID, P3_COORDINATOR_ID, isP3Specialist } from '../../../../packages/local-core/src/contracts/p3-assistant';
+export type { ConversationRoleId } from '../../../../packages/local-core/src/contracts/p3-assistant';
+export type AssistantContextAction = { targetAgentId?: import('../../../../packages/local-core/src/contracts/p3-assistant').ConversationRoleId } & ({ action: 'read' | 'initialize' } | { action: 'save'; text: string; expectedRevision: string | null });

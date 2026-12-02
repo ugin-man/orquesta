@@ -1,6 +1,13 @@
 import { existsSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { AssistantConversation } from './assistant-conversation';
+import { prepareDirectAgentConversation } from './direct-agent-conversation';
+import { P3_ASSISTANT_ID, P3_COORDINATOR_ID, isP3Specialist } from '../contracts/p3-assistant';
+import { specialistContexts, readSpecialistProfile } from './luca-specialist-provisioner';
+import { CoordinatorPlanning } from './coordinator-planning';
+import { requestIntake } from './assistant-request-intake';
+import { scanProjectFileInventory, testFileEvidence } from '@orquesta/project-structure/src/project-file-inventory.js';
 import executionKernelModule from '@orquesta/execution-kernel';
 import {
   AttachmentPreDispatchError,
@@ -14,6 +21,7 @@ import { handleCoreRequest } from './handler';
 import type { CoreDispatchRequest, CoreEvent, ProjectBootstrapResult, RepositorySelectRequest } from './protocol';
 import { InspectionRunController } from './inspection-run-controller';
 import { RepositoryRuntime } from './repository-runtime';
+import { enrichSkillCatalog } from './luca-skill-catalog';
 import {
   establishRuntimeBinding,
   readRuntimeBinding,
@@ -176,17 +184,68 @@ export interface DesktopCoreTransport {
 
 export function runDesktopCore(runtime: DesktopCodexService, coreTransport: DesktopCoreTransport): void {
   const writerLeases = new ProjectWriterLease();
-  const repository = new RepositoryRuntime();
+  const repository = new RepositoryRuntime({
+    readProjectFiles: async (rootPath, signal) => {
+      const { files, truncated, incomplete } = await scanProjectFileInventory({ workspaceRoot: rootPath, maxEntries: 10_000, signal });
+      const filesPartial = truncated || incomplete;
+      if (filesPartial) return { files, filesPartial, testFiles: null };
+      const { count, evidenceRefs } = testFileEvidence(files, files.length);
+      const testPaths = new Set(evidenceRefs);
+      return { files: files.map(file => testPaths.has(file.path) ? { ...file, testFile: true } : file),
+        filesPartial, testFiles: { count, evidenceRefs: evidenceRefs.slice(0, 8) } };
+    },
+    enrichSkills: (rootPath, skills, signal) => enrichSkillCatalog(rootPath, skills, signal,
+      (request, abort) => runtime.generateSkillCues(request, abort)),
+    readAvailableSkills: async rootPath => {
+      const { skills } = await runtime.getRoleCapabilities(rootPath);
+      return skills.map(({ id, name, description, enabled }) => ({ id, name, description, enabled }));
+    }
+  });
   const inspections = new InspectionRunController({ runtime });
   const workflows = new WorkflowRunController({ runtime });
   const sessionBindings = new SessionBindingResolver();
+  const planning = new CoordinatorPlanning(runtime, async projectId => {
+    const snapshot = repository.getSnapshot();
+    if (snapshot.project.id !== projectId || !snapshot.project.rootPathLabel) return [];
+    const projectRoot = snapshot.project.rootPathLabel;
+    return Promise.all(snapshot.agents.filter(agent => isP3Specialist(agent.id))
+      .map(async agent => ({ ...(await readSpecialistProfile(projectRoot, agent.id) ?? {}), id: agent.id, title: agent.displayName, specialty: agent.roleSummary ?? agent.role })));
+  }, () => repository.refresh(), resolveDesktopOperationRoot);
+  let planningRequested = false, planningRunning = false;
+  const kickPlanning = () => {
+    planningRequested = true;
+    if (planningRunning) return;
+    planningRunning = true;
+    void (async () => {
+      try { while (planningRequested) {
+        planningRequested = false;
+        await writerLeases.runSelected(({ rootPath, projectId }) => planning.pump(rootPath, projectId));
+      } } catch (error) { console.error('Coordinator queue is awaiting recovery', error); }
+      finally { planningRunning = false; if (planningRequested) kickPlanning(); }
+    })();
+  };
+  const assistant = new AssistantConversation(async input => {
+    return writerLeases.run(input.rootPath, input.projectId, async rootPath => {
+      if (input.request.status === 'confirmed') await planning.enqueue(rootPath, input.projectId, {
+        requestId: input.request.id, expectedRevision: input.request.revision, retryOf: null,
+        requestedModel: input.requestedModel, effort: input.effort });
+      kickPlanning();
+      return (await planning.list(rootPath, input.projectId)).find(item => item.id === input.request.id)!;
+    });
+  }, (rootPath, projectId) => planning.list(rootPath, projectId));
   const executionKernel = new DesktopExecutionKernelController({ runtime });
   const send = (event: CoreEvent) => coreTransport.postMessage(event);
   let selectedProject: Omit<RepositorySelectRequest, 'type' | 'correlationId' | 'attachmentSealedRoot'> | null = null;
   let bootstrapInFlight: Promise<ProjectBootstrapResult> | null = null;
   runtime.subscribe((notification) => {
     send({ type: 'runtime.notification', notification });
-    if (notification.kind === 'provider_connection') return;
+    if ((notification.kind === 'turn_completed' || notification.kind === 'turn_failed') && selectedProject) {
+      repository.scheduleProjectFiles();
+    }
+    if (notification.kind === 'provider_connection') {
+      void repository.refreshAvailableSkills(notification.state === 'connected');
+      return;
+    }
     void writerLeases.runSelected(async ({ rootPath }) => {
       const [, , workflowHandled] = await Promise.all([
         executionKernel.observe(notification, rootPath),
@@ -196,6 +255,8 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
       if (workflowHandled && notification.kind !== 'agent_message') {
         send({ type: 'workflow.catalog.changed', catalog: await workflows.readCatalog(rootPath) });
       }
+      if ((notification.kind === 'turn_completed' || notification.kind === 'turn_failed') &&
+          (notification.targetAgentId === P3_COORDINATOR_ID || isP3Specialist(notification.targetAgentId ?? ''))) kickPlanning();
     }).catch((error) => {
       console.error('Runtime notification observation failed', error);
     });
@@ -260,7 +321,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
           }
           try {
             if (writerLeases.hasSelectedWriter()) {
-              await repository.stop();
+              await repository.stop({ keepSubscriptions: true });
               await writerLeases.release();
             }
             selectedProject = {
@@ -314,8 +375,13 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
             }
             await writerLeases.select(selection.rootPath, selection.projectId);
             try {
-              const result = await writerLeases.runSelected(() => service.bootstrap());
-              const projected = bootstrapResult(result);
+              const projected = await writerLeases.runSelected(async () => {
+                const result = bootstrapResult(await service.bootstrap());
+                if (result.status === 'ready' && await assistant.contexts.prepareProject(selection.rootPath, selection.projectId)) {
+                  result.no_write = false;
+                }
+                return result;
+              });
               if (projected.status === 'ready') {
                 await activateProjectMessageDeliveryStorage(runtime, selection.rootPath);
                 await repository.select(selection);
@@ -323,10 +389,11 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
                 await inspections.reconcileProject(selection.projectId, selection.rootPath);
                 await workflows.reconcileProject(selection.projectId, selection.rootPath);
                 await repository.refresh();
+                kickPlanning();
               }
               return projected;
             } catch (error) {
-              await repository.stop().catch(() => undefined);
+              await repository.stop({ keepSubscriptions: true }).catch(() => undefined);
               await writerLeases.release().catch(() => undefined);
               throw error;
             }
@@ -335,6 +402,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
           send({ type: 'project.bootstrap.result', correlationId: request.correlationId, result });
         } else if (request.type === 'repository.get-snapshot') {
           const snapshot = repository.getSnapshot();
+          repository.scheduleProjectFiles();
           send({ type: 'repository.snapshot.result', correlationId: request.correlationId, snapshot });
         } else if (request.type === 'business.work-orders.read') {
           const rootPath = writerLeases.selectedRootPath;
@@ -366,7 +434,37 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
             providerConnectionId: result.providerConnectionId,
             decision: result.decision
           });
+        } else if (request.type === 'assistant.initialize' || request.type === 'assistant.context.read' || request.type === 'assistant.context.save') {
+          const specialist = isP3Specialist(request.targetAgentId ?? '');
+          if (specialist) await sessionBindings.resolveActiveSession(request.rootPath, request.projectId, request.targetAgentId!);
+          const contexts = specialist ? specialistContexts(request.targetAgentId!) : request.targetAgentId === P3_COORDINATOR_ID ? planning.contexts : assistant.contexts;
+          if (specialist && !await contexts.initialized(request.rootPath, request.projectId)) throw new Error('specialist_context_not_initialized');
+          const context = request.type === 'assistant.initialize'
+            ? await contexts.initialize(request.rootPath, request.projectId)
+            : request.type === 'assistant.context.save'
+              ? await contexts.save(request.rootPath, request.projectId, request.text, request.expectedRevision)
+              : await contexts.read(request.rootPath, request.projectId);
+          if (request.type === 'assistant.initialize') await repository.refresh();
+          send({ type: 'assistant.context.result', correlationId: request.correlationId, context });
+        } else if (request.type === 'assistant.requests.read' || request.type === 'assistant.requests.update') {
+          if (!await assistant.contexts.initialized(request.rootPath, request.projectId)) throw new Error('assistant_context_not_initialized');
+          const intake = await requestIntake(request.rootPath, request.projectId);
+          if (request.type === 'assistant.requests.update') {
+            const item = intake.update(request.update, { kind: 'user', messageId: request.update.operationId, text: request.update.authorizationQuote ?? '' });
+            if (item.status === 'confirmed') await planning.enqueue(request.rootPath, request.projectId, {
+              requestId: item.id, expectedRevision: item.revision, retryOf: null, requestedModel: null, effort: null });
+          }
+          if (request.type === 'assistant.requests.update') kickPlanning();
+          send({ type: 'assistant.requests.result', correlationId: request.correlationId, requests: await planning.list(request.rootPath, request.projectId) });
+        } else if (request.type === 'assistant.planning.start') {
+          await planning.enqueue(request.rootPath, request.projectId, request.input);
+          kickPlanning();
+          send({ type: 'assistant.requests.result', correlationId: request.correlationId, requests: await planning.list(request.rootPath, request.projectId) });
         } else if (request.type === 'runtime.send') {
+          const sendRequest = request;
+          const isAssistant = request.targetAgentId === P3_ASSISTANT_ID;
+          const directRole = request.targetAgentId === P3_COORDINATOR_ID || isP3Specialist(request.targetAgentId)
+            ? request.targetAgentId : null;
           let activeSession;
           try {
             activeSession = await sessionBindings.resolveActiveSession(
@@ -382,18 +480,33 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
               );
             }
           } catch (error) {
-            throw new CoreDispatchFailure(error, true);
+            if (isAssistant && error instanceof SessionBindingResolutionError && error.code === 'SESSION_BINDING_ACTIVE_OWNER_MISSING'
+              && await assistant.contexts.initialized(request.rootPath, request.projectId)) {
+              activeSession = { threadId: null, attachmentToolState: 'supported' as const };
+            } else throw new CoreDispatchFailure(error, true);
           }
           const runtimeInput = {
             ...request,
+            humanSkillMentions: true,
             threadId: activeSession.threadId,
             attachmentToolState: activeSession.attachmentToolState,
             recommendedModel: request.recommendedModel ?? null,
-            requestedModel: request.requestedModel ?? null
+            requestedModel: request.requestedModel ?? null,
+            ...(isAssistant ? {
+              onThreadReady: (threadId: string) => assistant.admit(sendRequest.rootPath, sendRequest.projectId, threadId),
+              prepareConversation: (fingerprint: string) => assistant.prepare({ rootPath: sendRequest.rootPath,
+                projectId: sendRequest.projectId, messageId: sendRequest.messageId ?? sendRequest.correlationId, text: sendRequest.text,
+                requestedModel: sendRequest.requestedModel ?? null, effort: sendRequest.effort ?? null }, fingerprint),
+            } : directRole ? {
+              prepareConversation: async (fingerprint: string) => prepareDirectAgentConversation({ rootPath: sendRequest.rootPath,
+                projectId: sendRequest.projectId, targetAgentId: directRole,
+                messageId: sendRequest.messageId ?? sendRequest.correlationId, text: sendRequest.text }, fingerprint,
+                await planning.list(sendRequest.rootPath, sendRequest.projectId), assistant.humanMessages),
+            } : {}),
           };
           let result;
           try {
-            result = executionKernel.enabled
+            result = executionKernel.enabled && !isAssistant && !directRole
               ? await executionKernel.dispatch(runtimeInput)
               : await runtime.sendMessage(runtimeInput);
           } catch (error) {
@@ -421,6 +534,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
           });
         } else if (request.type === 'runtime.turn.steer') {
           const result = await runtime.steerTurn(request);
+          assistant.humanMessages.steer(result.threadId, result.turnId, { messageId: request.steerId, text: request.text });
           send({
             type: 'runtime.turn.steer.accepted',
             correlationId: request.correlationId,
@@ -470,7 +584,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
           );
           const page = await runtime.listLogicalConversation({ ...request, generations });
           send({ type: 'runtime.conversation.result', correlationId: request.correlationId, page });
-        } else {
+        } else if (request.type === 'runtime.info') {
           const info = await runtime.getRuntimeInfo({ probe: request.probe });
           send({ type: 'runtime.info.result', correlationId: request.correlationId, info });
         }

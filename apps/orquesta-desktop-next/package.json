@@ -26,8 +26,8 @@
   },
   "dependencies": {
     "@assistant-ui/react": "0.15.1",
-    "@openai/codex": "0.144.5",
-    "@openai/codex-sdk": "0.144.5",
+    "@openai/codex": "0.153.3",
+    "@openai/codex-sdk": "0.153.3",
     "@tauri-apps/api": "^2.8.0",
     "@tauri-apps/plugin-notification": "2.3.3",
     "lucide-react": "^0.468.0",

@@ -1,4 +1,5 @@
 import type {
+  AssistantContextAction, AssistantContextView, AssistantRequestItem, AssistantRequestUpdate, AssignmentPlanningStart,
   ComposerAttachment,
   ConversationActivityCursor,
   ConversationCursor,
@@ -657,6 +658,41 @@ export class TauriDesktopClient implements DesktopClient {
     const result = await this.#runtimeCall(authority, 'workflow.catalog.read', { projectId: authority.projectId });
     if (!isRecord(result)) throw new Error('Workflow catalog response is invalid.');
     return parseWorkflowCatalog(result.catalog);
+  }
+
+  async assistantContext(authority: RuntimeAuthority, input: AssistantContextAction): Promise<AssistantContextView> {
+    const method = input.action === 'initialize' ? 'assistant.initialize' : input.action === 'save' ? 'assistant.context.save' : 'assistant.context.read';
+    const result = await this.#runtimeCall(authority, method, { projectId: authority.projectId,
+      ...(input.targetAgentId ? { targetAgentId: input.targetAgentId } : {}),
+      ...(input.action === 'save' ? { text: input.text, expectedRevision: input.expectedRevision } : {}) });
+    // Sidecar responseResult unwraps a single Core event field before Native returns it.
+    if (!isRecord(result) || result.projectId !== authority.projectId
+      || result.agentId !== (input.targetAgentId ?? 'p3-assistant') || !isRecord(result.instructions)
+      || typeof result.instructions.text !== 'string' || !Array.isArray(result.sources)
+      || !['not_started', 'applied', 'next_turn', 'missing'].includes(String(result.applicationState))) throw new Error('Assistant context response is invalid.');
+    return result as unknown as AssistantContextView;
+  }
+
+  async assistantRequests(authority: RuntimeAuthority, update?: AssistantRequestUpdate): Promise<AssistantRequestItem[]> {
+    const result = await this.#runtimeCall(authority, update ? 'assistant.requests.update' : 'assistant.requests.read', {
+      projectId: authority.projectId, ...(update ? { update } : {}),
+    });
+    return this.#parseRequests(result);
+  }
+
+  async startAssignmentPlanning(authority: RuntimeAuthority, input: AssignmentPlanningStart): Promise<AssistantRequestItem[]> {
+    return this.#parseRequests(await this.#runtimeCall(authority, 'assistant.planning.start', { projectId: authority.projectId, input }));
+  }
+
+  #parseRequests(result: unknown): AssistantRequestItem[] {
+    if (!Array.isArray(result) || result.some(item => !isRecord(item)
+      || typeof item.id !== 'string' || !Number.isSafeInteger(item.revision)
+      || !['draft', 'confirmed', 'withdrawn'].includes(String(item.status))
+      || !['not_dispatched', 'preparing', 'working', 'revising', 'reviewing', 'completed', 'needs_revision', 'failed', 'unknown', 'cancelled'].includes(String(item.executionState))
+      || (item.execution != null && (!isRecord(item.execution) || typeof item.execution.id !== 'string' || item.execution.state !== item.executionState))
+      || (item.planning != null && (!isRecord(item.planning) || !['queued', 'planning', 'ready', 'failed', 'unknown', 'superseded'].includes(String(item.planning.state))
+        || item.planning.coordinatorAgentId !== 'p3-coordinator')))) throw new Error('Assistant requests response is invalid.');
+    return result as AssistantRequestItem[];
   }
 
   async saveWorkflowDefinition(authority: RuntimeAuthority, input: {

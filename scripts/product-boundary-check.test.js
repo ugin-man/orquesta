@@ -336,14 +336,14 @@ test("central architecture guards reject retired parallel write and read paths",
 
 test("Codex dependency gate accepts only the pinned SDK runtime set", () => {
   const validSdk = {
-    version: "0.144.5",
-    resolved: "https://registry.npmjs.org/@openai/codex-sdk/-/codex-sdk-0.144.5.tgz",
+    version: "0.153.3",
+    resolved: "https://registry.npmjs.org/@openai/codex-sdk/-/codex-sdk-0.153.3.tgz",
     integrity: "sha512-evidence",
   };
   const validPlatform = {
     name: "@openai/codex",
-    version: "0.144.5-win32-x64",
-    resolved: "https://registry.npmjs.org/@openai/codex/-/codex-0.144.5-win32-x64.tgz",
+    version: "0.153.3-win32-x64",
+    resolved: "https://registry.npmjs.org/@openai/codex/-/codex-0.153.3-win32-x64.tgz",
     integrity: "sha512-evidence",
     optional: true,
     os: ["win32"],

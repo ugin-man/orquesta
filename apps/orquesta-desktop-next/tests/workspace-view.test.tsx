@@ -15,6 +15,20 @@ import type { NotificationGateway } from '../src/application/notification-coordi
 import { createInitialApplicationState, type ApplicationState } from '../src/application/state';
 import type { ApplicationStore } from '../src/application/store';
 
+test('opens at the assistant without a creation button and separates it from work agents', async () => {
+  const { container } = render(<App client={new PreviewDesktopClient({ assistantFirst: true })} />);
+  const assistantGroup = await screen.findByRole('region', { name: 'Conversation partner' });
+  const assistant = within(assistantGroup).getByRole('button', { name: /Assistant/ });
+  expect(assistant).toHaveClass('is-selected');
+  const workAgents = screen.getByRole('region', { name: 'Work agents' });
+  expect(within(workAgents).queryByRole('button', { name: /Assistant/ })).toBeNull();
+  expect(assistantGroup.compareDocumentPosition(workAgents) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(workAgents.querySelector('header > b')?.textContent).toBe(String(previewSnapshot.agents.filter(agent => !['orquesta-admin', 'user-support'].includes(agent.id)).slice(0, 8).length));
+  expect(screen.queryByRole('button', { name: /Start a new discussion|新しい相談を始める/ })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Requests and results' })).toBeInTheDocument();
+  expect(container.querySelector('.assistant-entry')).toBeNull();
+});
+
 test('renders the supplied Orquesta symbol in the workspace brand', async () => {
   render(<App client={new PreviewDesktopClient()} />);
   const brand = await screen.findByText('ORQUESTA');
@@ -25,6 +39,27 @@ test('renders the supplied Orquesta symbol in the workspace brand', async () => 
   expect(image).toHaveAttribute('alt', '');
   expect(header!.querySelector('.ledger-brand-mark')).toBeNull();
   expect(header).toHaveAttribute('data-tauri-drag-region');
+});
+
+test('coordinator and specialist retain direct chat, composer and settings; work orders do not occupy the agent roster', async () => {
+  const state = createInitialApplicationState();
+  const coordinator = { ...previewSnapshot.agents[0], id: 'p3-coordinator', displayName: '統括者' };
+  const specialist = { ...coordinator, id: 'p3-specialist-123456abcdef-1', displayName: '専門家' };
+  const snapshot = { ...previewSnapshot, agents: [...previewSnapshot.agents, coordinator, specialist] };
+  const store = { assistantRequests: vi.fn().mockResolvedValue([]), getState: () => state,
+    readComposerGuideDismissed: vi.fn().mockReturnValue(true) } as unknown as ApplicationStore;
+  for (const agent of [coordinator, specialist]) {
+    const view = render(<WorkspaceView state={{ ...state, phase: 'workspace', snapshot, selectedProjectId: snapshot.project.id,
+      selectedAgentId: agent.id, projectBootstrap: { status: 'ready', noWrite: true, reason: null }, runtimeAuthority: { projectId: snapshot.project.id } as RuntimeAuthority,
+      runtimeStatus: { ...state.runtimeStatus, lifecycle: 'Ready' } as ApplicationState['runtimeStatus'] }} store={store}
+      locale="ja" onLocaleChange={vi.fn()} onNotificationsChange={vi.fn()} />);
+    expect(view.container.querySelector('.coordinator-return')).toBeNull();
+    expect(view.container.querySelector('.work-order-group')).toBeNull();
+    expect(view.container.querySelector('.orquesta-thread-root')).not.toBeNull();
+    expect(view.container.querySelector('.composer-access-trigger')).not.toBeNull();
+    expect(view.container.querySelector('textarea')).not.toBeNull();
+    cleanup();
+  }
 });
 
 test('shows the integrated chrome only when Browser Preview explicitly requests the native frame', async () => {
@@ -1814,6 +1849,53 @@ describe('Desktop Next work-first shell', () => {
     expect(screen.getByText('~/Projects/test1/auto-test-1/numbers.txt')).toBeInTheDocument();
     expect(screen.queryByText('Turn diff')).not.toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: 'Show output' })).toHaveLength(4);
+  });
+
+  test('opens work history and navigates changed files with the keyboard', async () => {
+    const user = userEvent.setup();
+    const snapshot = { ...previewSnapshot, project: { ...previewSnapshot.project, rootPath: 'C:/Users/example/Projects/test1' },
+      projectMap: { filesSource: 'filesystem' as const, files: [{ path: 'auto-test-1/numbers.txt', kind: 'file' as const }], activities: [] } };
+    const client = withBootstrap(new PreviewDesktopClient({ conversationActivityFixture: true, theme: 'light' }), bootstrap => ({ ...bootstrap, snapshot }));
+    vi.spyOn(client, 'readSnapshot').mockResolvedValue(snapshot);
+    render(<App client={client} />);
+
+    const summary = await screen.findByRole('button', { name: 'Worked · Edited 3 files · Ran 4 commands' });
+    const filePath = (number: number) => `~/Projects/test1/auto-test-${number}/numbers.txt`;
+    expect(screen.queryByText(filePath(1))).not.toBeInTheDocument();
+    summary.focus();
+    await user.keyboard('{Enter}');
+    expect(summary).toHaveAttribute('aria-expanded', 'true');
+    const region = screen.getByRole('region', { name: 'Work details' });
+    expect(summary).toHaveAttribute('aria-controls', region.id);
+    const files = within(region).getAllByRole('button', { name: /numbers.txt/u });
+    for (let index = 0; index < 12 && document.activeElement !== files[0]; index += 1) await user.tab();
+    expect(files[0]).toHaveFocus();
+    await user.tab();
+    expect(files[1]).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(files[0]).toHaveFocus();
+    await user.keyboard('{ArrowDown}');
+    expect(files[1]).toHaveFocus();
+    await user.keyboard('{End}');
+    expect(files[2]).toHaveFocus();
+    await user.keyboard('{Home}');
+    expect(files[0]).toHaveFocus();
+    await user.keyboard('{ArrowDown}{ArrowUp}{Enter}');
+    expect(files[0]).toHaveAttribute('aria-expanded', 'true');
+    const details = document.getElementById(files[0].getAttribute('aria-controls')!)!;
+    expect(within(details).getByText('Created')).toBeVisible();
+    expect(within(details).getByText(filePath(1), { selector: 'code' })).toBeVisible();
+    expect(within(details).getByRole('button', { name: 'Find in project map' })).toBeVisible();
+    await user.keyboard('{Escape}');
+    expect(summary).toHaveFocus();
+    expect(summary).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('region', { name: 'Work details' })).not.toBeInTheDocument();
+    await user.click(summary);
+    await user.click(screen.getByRole('button', { name: filePath(1) }));
+    await user.click(screen.getByRole('button', { name: 'Find in project map' }));
+    expect(await screen.findByTitle('auto-test-1/numbers.txt')).toHaveFocus();
+    await user.click(screen.getByRole('button', { name: 'Show all files' }));
+    expect(screen.getByRole('button', { name: /auto-test-1 Folder/i })).toHaveAttribute('aria-expanded', 'false');
   });
 
   test('updates the same compact activity group from running to completed', async () => {

@@ -1,4 +1,5 @@
 import type {
+  AssistantContextAction, AssistantContextView, AssistantRequestItem, AssistantRequestUpdate,
   ComposerAttachment,
   ConversationActivity,
   ConversationActivityCursor,
@@ -435,6 +436,8 @@ function stoppedStatus(revision: number): RuntimeStatus {
 }
 
 export interface PreviewDesktopClientOptions {
+  /** Browser preview uses the current entry flow; older focused fixtures can stay coordinator-based. */
+  assistantFirst?: boolean;
   recovery?: boolean;
   state?: 'ready' | 'empty' | 'uninitialized';
   organizationSize?: number;
@@ -453,6 +456,9 @@ export class PreviewMethodNotConfiguredError extends Error {
 }
 
 export class PreviewDesktopClient implements DesktopClient {
+  readonly #assistantFirst: boolean;
+  #assistantContext: AssistantContextView | null = null;
+  #assistantRequests: AssistantRequestItem[] = [];
   readonly #listeners = new Set<(event: DesktopEvent) => void>();
   readonly #messages: ReadonlyMap<string, ConversationMessage[]>;
   readonly #status: RuntimeStatus;
@@ -475,6 +481,7 @@ export class PreviewDesktopClient implements DesktopClient {
   #disposed = false;
 
   constructor(options: PreviewDesktopClientOptions = {}) {
+    this.#assistantFirst = options.assistantFirst === true;
     let status = clone(readyStatus);
     let snapshot: WorkspaceSnapshot | null = clone(previewSnapshot);
     let projects = clone(previewProjects);
@@ -691,8 +698,11 @@ export class PreviewDesktopClient implements DesktopClient {
     };
   }
 
-  async bootstrapProject(_authority: RuntimeAuthority): Promise<ProjectBootstrapResult> {
-    return { status: 'ready', noWrite: true, reason: null };
+  async bootstrapProject(authority: RuntimeAuthority): Promise<ProjectBootstrapResult> {
+    if (!this.#assistantFirst) return { status: 'ready', noWrite: true, reason: null };
+    const initialized = this.#assistantContext !== null;
+    await this.assistantContext(authority, { action: 'initialize' });
+    return { status: 'ready', noWrite: initialized, reason: null };
   }
 
   async readBusinessWorkOrders(
@@ -900,6 +910,33 @@ export class PreviewDesktopClient implements DesktopClient {
     return { definitions: [], batches: [], maxAttemptsPerBatch: 50 };
   }
 
+  async assistantContext(authority: RuntimeAuthority, input: AssistantContextAction): Promise<AssistantContextView> {
+    if (!this.#assistantContext && input.action !== 'initialize') throw new PreviewMethodNotConfiguredError('assistantContext');
+    if (!this.#assistantContext) {
+      this.#assistantContext = { initialized: true, projectId: authority.projectId, agentId: 'p3-assistant',
+        instructions: { text: '', revision: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', status: 'present', path: '.orquesta/context/agents/p3-assistant/USER_INSTRUCTIONS.md' },
+        savedRevision: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', appliedRevision: null, appliedAt: null,
+        applicationState: 'not_started', sources: ['USER_INSTRUCTIONS.md', 'SPECIALTY.md', 'MEMORY.md'].map(name => ({ path: `.orquesta/context/agents/p3-assistant/${name}`, bytes: 0, status: 'present' as const })) };
+      this.#snapshot?.agents.unshift({ id: 'p3-assistant', displayName: 'アシスタント', role: 'assistant', roleSummary: '相談と依頼の整理', status: 'standby',
+        currentTaskId: null, currentTaskTitle: null, parentAgentId: null, teamId: null, lineId: null,
+        progressPercent: null, lastEvidenceAt: null, recentEvidence: [], history: [] });
+    }
+    if (input.action === 'save') {
+      if (input.expectedRevision !== this.#assistantContext.instructions.revision) throw new Error('assistant_context_conflict');
+      const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input.text)));
+      const revision = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+      this.#assistantContext.instructions = { ...this.#assistantContext.instructions, text: input.text, revision };
+      this.#assistantContext.savedRevision = revision;
+      this.#assistantContext.applicationState = 'not_started';
+    }
+    return clone(this.#assistantContext);
+  }
+
+  async assistantRequests(_authority: RuntimeAuthority, update?: AssistantRequestUpdate): Promise<AssistantRequestItem[]> {
+    if (update) throw new PreviewMethodNotConfiguredError('assistantRequests');
+    return clone(this.#assistantRequests);
+  }
+
   async saveWorkflowDefinition(
     _authority: RuntimeAuthority,
     _input: { workflowId: string | null; name: string; prompt: string; checks: WorkflowCheck[] },
@@ -1030,6 +1067,7 @@ export function createPreviewDesktopClient(search = typeof window === 'undefined
     .map((value) => Number(value.trim()))
     .filter((value) => Number.isFinite(value) && value > 0);
   return new PreviewDesktopClient({
+    assistantFirst: true,
     recovery: params.get('scenario') === 'recovery',
     state: state === 'empty' || state === 'uninitialized' ? state : 'ready',
     organizationSize: Number.isFinite(organizationSize) && organizationSize > 0 ? organizationSize : undefined,

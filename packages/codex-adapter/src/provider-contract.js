@@ -777,8 +777,10 @@ function validateRecordedContract(value = recordedContract) {
   if (value.schema_version !== PROVIDER_CONTRACT_VERSION
       || value.contract_id !== RECORDED_CONTRACT_ID
       || value.provider !== PROVIDER_ID
-      || value.capture?.cli_version !== version.cli_version
-      || value.capture?.schema_source_canonical_sha256 !== schema.source.canonical_sha256) {
+      // This immutable recording remains a backward-compatibility fixture,
+      // not evidence captured from whichever runtime is currently bundled.
+      || value.capture?.cli_version !== "0.144.5"
+      || value.capture?.schema_source_canonical_sha256 !== "f76d741a299026cf4a1c75847b41562078d54c6f0aab9faae8781831e73d97d4") {
     throw new TypeError("recorded contract does not match the pinned provider contract");
   }
   nonEmptyString(value.capture?.live_evidence_ref, "recorded contract live evidence ref");

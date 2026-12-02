@@ -22,6 +22,7 @@ import type {
   SessionBindingVisibility
 } from '@orquesta/contracts';
 import { PROJECT_STORAGE, projectStoragePath } from './project-storage-layout';
+import { P3_ASSISTANT_ID } from '../contracts/p3-assistant';
 
 // Sole binding and ownership lifecycle authority. Compaction signals may request a transition,
 // but no hook or projection may persist a parallel session registry.
@@ -558,7 +559,7 @@ export class SessionBindingStore {
       requestId: null,
       placementIntentId: null,
       taskId: null
-    }, true);
+    }, 'foundation');
   }
 
   async upsertAcceptedPersistentBinding(input: UpsertAcceptedPersistentBindingInput): Promise<SessionBindingMutationResult> {
@@ -567,24 +568,51 @@ export class SessionBindingStore {
       'handoffTurnId', 'acceptedAt', 'runtimeAuthorityId', 'visibility', 'profileId',
       'requestId', 'placementIntentId', 'taskId'
     ], 'attachmentToolState', 'upsertAcceptedPersistentBinding input');
-    return this.#upsertAcceptedBinding(input, false);
+    return this.#upsertAcceptedBinding(input, 'persistent');
+  }
+
+  /** A user-facing conversation is bound after thread admission, without a fake
+   * placement task or a fabricated handoff response from the model. */
+  async upsertAssistantConversation(input: Omit<UpsertAcceptedFoundationBindingInput, 'handoffTurnId' | 'agentId'> & { agentId: typeof P3_ASSISTANT_ID }): Promise<SessionBindingMutationResult> {
+    exactKeysWithOptional(input, [
+      'rootPath', 'projectId', 'expectedRevision', 'sessionId', 'agentId', 'threadId',
+      'acceptedAt', 'runtimeAuthorityId', 'visibility'
+    ], 'attachmentToolState', 'upsertAssistantConversation input');
+    if (input.agentId !== P3_ASSISTANT_ID) fail('SESSION_BINDING_INPUT_INVALID', 'assistant identity is not canonical');
+    return this.#upsertAcceptedBinding({ ...input, handoffTurnId: null,
+      profileId: 'p3:assistant:v1', requestId: null, placementIntentId: null, taskId: null }, 'assistant');
+  }
+
+  async upsertCoordinatorConversation(input: Omit<UpsertAcceptedFoundationBindingInput, 'handoffTurnId' | 'agentId'> & { agentId: 'p3-coordinator' }): Promise<SessionBindingMutationResult> {
+    exactKeysWithOptional(input, ['rootPath', 'projectId', 'expectedRevision', 'sessionId', 'agentId', 'threadId',
+      'acceptedAt', 'runtimeAuthorityId', 'visibility'], 'attachmentToolState', 'upsertCoordinatorConversation input');
+    if (input.agentId !== 'p3-coordinator') fail('SESSION_BINDING_INPUT_INVALID', 'coordinator identity is not canonical');
+    return this.#upsertAcceptedBinding({ ...input, handoffTurnId: null,
+      profileId: 'p3:coordinator:v1', requestId: null, placementIntentId: null, taskId: null }, 'assistant');
   }
 
   async #upsertAcceptedBinding(input: Omit<UpsertAcceptedPersistentBindingInput,
-    'requestId' | 'placementIntentId' | 'taskId'> & {
+    'requestId' | 'placementIntentId' | 'taskId' | 'handoffTurnId'> & {
+      handoffTurnId: string | null;
       requestId: string | null;
       placementIntentId: string | null;
       taskId: string | null;
-    }, foundationEntry: boolean): Promise<SessionBindingMutationResult> {
+    }, entryKind: 'foundation' | 'persistent' | 'assistant'): Promise<SessionBindingMutationResult> {
     assertCanonicalIdentifier(input.projectId, 'projectId', 128);
     assertCanonicalIdentifier(input.sessionId, 'sessionId', 128);
     assertCanonicalIdentifier(input.agentId, 'agentId', 128);
     assertCanonicalIdentifier(input.threadId, 'threadId', 256);
-    assertCanonicalIdentifier(input.handoffTurnId, 'handoffTurnId', 256);
+    if (entryKind !== 'assistant') assertCanonicalIdentifier(input.handoffTurnId as string, 'handoffTurnId', 256);
     assertCanonicalIdentifier(input.runtimeAuthorityId, 'runtimeAuthorityId', 256);
     assertCanonicalIdentifier(input.profileId, 'profileId', 256);
     const reservedFoundation = FOUNDATION_AGENT_ID_SET.has(input.agentId);
-    if (foundationEntry) {
+    if (entryKind === 'assistant') {
+      if (!((input.agentId === P3_ASSISTANT_ID && input.profileId === 'p3:assistant:v1')
+        || (input.agentId === 'p3-coordinator' && input.profileId === 'p3:coordinator:v1'))
+        || input.handoffTurnId !== null || input.requestId !== null || input.placementIntentId !== null || input.taskId !== null) {
+        fail('SESSION_BINDING_INPUT_INVALID', 'assistant conversation cannot claim execution or placement provenance');
+      }
+    } else if (entryKind === 'foundation') {
       if (!reservedFoundation || input.profileId !== `foundation:${input.agentId}:v1`) {
         fail('SESSION_BINDING_FOUNDATION_AGENT_INVALID', 'foundation binding identity is not canonical');
       }
@@ -592,6 +620,9 @@ export class SessionBindingStore {
         fail('SESSION_BINDING_INPUT_INVALID', 'foundation bindings cannot claim placement provenance');
       }
     } else {
+      if ([P3_ASSISTANT_ID, 'p3-coordinator'].includes(input.agentId) || /^p3:(assistant|coordinator):/.test(input.profileId)) {
+        fail('SESSION_BINDING_INPUT_INVALID', 'assistant identity is reserved for the conversation entry point');
+      }
       if (reservedFoundation) {
         fail('SESSION_BINDING_FOUNDATION_AGENT_RESERVED', `agentId ${input.agentId} must use the foundation binding entry point`);
       }

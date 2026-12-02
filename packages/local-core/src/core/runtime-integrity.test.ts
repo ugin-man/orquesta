@@ -8,14 +8,14 @@ import { verifyDesktopRuntimeIntegrity } from './runtime-integrity';
 
 const temporaryRoots: string[] = [];
 const packages = [
-  { directory: 'codex-sdk', name: '@openai/codex-sdk', version: '0.144.5' },
-  { directory: 'codex', name: '@openai/codex', version: '0.144.5' },
-  { directory: 'codex-win32-x64', name: '@openai/codex', version: '0.144.5-win32-x64' }
+  { directory: 'codex-sdk', name: '@openai/codex-sdk', version: '0.153.3' },
+  { directory: 'codex', name: '@openai/codex', version: '0.153.3' },
+  { directory: 'codex-win32-x64', name: '@openai/codex', version: '0.153.3-win32-x64' }
 ];
 const fileContents = new Map<string, Buffer>([
-  ['node_modules/@openai/codex-sdk/package.json', Buffer.from('{"name":"@openai/codex-sdk","version":"0.144.5"}\n')],
-  ['node_modules/@openai/codex/package.json', Buffer.from('{"name":"@openai/codex","version":"0.144.5"}\n')],
-  ['node_modules/@openai/codex-win32-x64/package.json', Buffer.from('{"name":"@openai/codex","version":"0.144.5-win32-x64"}\n')],
+  ['node_modules/@openai/codex-sdk/package.json', Buffer.from('{"name":"@openai/codex-sdk","version":"0.153.3"}\n')],
+  ['node_modules/@openai/codex/package.json', Buffer.from('{"name":"@openai/codex","version":"0.153.3"}\n')],
+  ['node_modules/@openai/codex-win32-x64/package.json', Buffer.from('{"name":"@openai/codex","version":"0.153.3-win32-x64"}\n')],
   ['node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe', Buffer.from('fixture-executable')]
 ]);
 
@@ -71,7 +71,7 @@ describe('verifyDesktopRuntimeIntegrity', () => {
     const fixture = await createRuntimeFixture();
     const packagePath = path.join(fixture.runtimeRoot, 'node_modules', '@openai', 'codex', 'package.json');
     const original = await readFile(packagePath);
-    const tampered = Buffer.from(original.toString('utf8').replace('0.144.5', '0.144.6'));
+    const tampered = Buffer.from(original.toString('utf8').replace('0.153.3', '0.144.6'));
     expect(tampered.byteLength).toBe(original.byteLength);
     await writeFile(packagePath, tampered);
 

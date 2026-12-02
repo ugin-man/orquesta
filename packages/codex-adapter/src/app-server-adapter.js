@@ -7,6 +7,7 @@ const schema = require("../protocol/app-server-schema.json");
 const {
   ADAPTER_PACKAGE,
   CAPABILITY_METHODS,
+  assertCorrelationId,
   createAdapterFailure,
   deepFreeze,
   defineCodexAdapter
@@ -118,8 +119,10 @@ function createAppServerAdapter({
 } = {}) {
   const eventListeners = new Set();
   const activeTurns = new Map();
+  const pendingFinalResponses = new Set();
+  const pendingThreadUnsubscribes = new Set();
   const threadCorrelations = new Map();
-  const pendingThreadCorrelations = new Set();
+  const pendingThreadCorrelations = new Map();
   const pendingTurnStarts = new Map();
   const orphanThreadFrames = new Map();
   const orphanTurnFrames = new Map();
@@ -146,6 +149,40 @@ function createAppServerAdapter({
   let modelCatalog = null;
   let modelCatalogPromise = null;
 
+  function observeFinalResponse(response, { method, params }) {
+    if (!response || response.status !== null) return;
+    if (method === "turn/completed") {
+      const status = params.turn.status;
+      response.status = ["completed", "failed", "interrupted"].includes(status) ? status : "unknown";
+    } else if (method === "error" && params.willRetry !== true) {
+      response.status = "failed";
+    } else if (method === "item/completed") {
+      const item = params.item;
+      if (item?.type !== "agentMessage" || typeof item.text !== "string") return;
+      if (item.phase === "final_answer") {
+        response.text = item.text;
+        response.hasFinalPhase = true;
+      } else if (item.phase == null && !response.hasFinalPhase) {
+        response.text = item.text;
+      }
+    }
+  }
+
+  function finishFinalResponse(response, fallbackStatus) {
+    if (!pendingFinalResponses.delete(response)) return;
+    const result = {
+      status: response.status ?? fallbackStatus,
+      text: response.status === null ? null : response.text
+    };
+    // Consumer failures must never close the transport or expose private text.
+    void Promise.resolve().then(() => response.callback(result)).catch(() => undefined);
+  }
+
+  function disconnectFinalResponses() {
+    for (const response of pendingFinalResponses) finishFinalResponse(response, "disconnected");
+    pendingThreadUnsubscribes.clear();
+  }
+
   function beginProviderRetirement(providerConnectionId, reason) {
     if (providerConnectionId !== currentProviderStreamId || !transport || providerRetirementPromise) return;
     const connection = transport;
@@ -165,6 +202,7 @@ function createAppServerAdapter({
         });
       }
       if (transport === connection) {
+        disconnectFinalResponses();
         activeTurns.clear();
         threadCorrelations.clear();
         pendingThreadCorrelations.clear();
@@ -237,6 +275,12 @@ function createAppServerAdapter({
     const remaining = (pendingTurnStarts.get(threadId) ?? 1) - 1;
     if (remaining > 0) pendingTurnStarts.set(threadId, remaining);
     else pendingTurnStarts.delete(threadId);
+  }
+
+  function endPendingThreadResume(threadId) {
+    const remaining = pendingThreadCorrelations.get(threadId) - 1;
+    if (remaining > 0) pendingThreadCorrelations.set(threadId, remaining);
+    else pendingThreadCorrelations.delete(threadId);
   }
 
   async function discardTurnOrphans(threadId, retainedKey = null) {
@@ -389,7 +433,7 @@ function createAppServerAdapter({
     }
   }
 
-  async function handleNotification(message) {
+  async function handleNotification(message, connection = transport, captureFinal = true) {
     try {
       if (!schema.server_notifications[message?.method]) {
         onDiagnostic({
@@ -434,10 +478,12 @@ function createAppServerAdapter({
         return;
       }
 
-      const turnId = params.turn?.id || params.turnId;
+      const turnId = message.method === "turn/started" || message.method === "turn/completed"
+        ? params.turn.id
+        : params.turnId;
       const key = turnKey(params.threadId, turnId);
-      const correlationId = activeTurns.get(key);
-      if (!correlationId) {
+      const active = activeTurns.get(key);
+      if (!active) {
         if (hasPendingTurnStart(params.threadId)) {
           queueOrphanFrame(orphanTurnFrames, key, { kind: "notification", message });
         } else {
@@ -445,6 +491,9 @@ function createAppServerAdapter({
         }
         return;
       }
+
+      const { correlationId, finalResponse } = active;
+      if (captureFinal) observeFinalResponse(finalResponse, message);
 
       if (message.method === "turn/started") {
         emitEvent({
@@ -472,6 +521,8 @@ function createAppServerAdapter({
           item_id: params.item?.id || null
         });
       } else if (message.method === "turn/completed") {
+        if (active.terminalObserved) return;
+        active.terminalObserved = true;
         approvalRelay.expireTurn(params.threadId, turnId);
         await dynamicToolRelay.expireTurn(currentProviderStreamId, params.threadId, turnId, "turn_terminal");
         emitEvent({
@@ -481,12 +532,16 @@ function createAppServerAdapter({
           turn_id: turnId,
           status: params.turn.status
         });
-        activeTurns.delete(turnKey(params.threadId, turnId));
+        if (activeTurns.get(key) === active) activeTurns.delete(key);
+        finishFinalResponse(finalResponse, "unknown");
       } else if (message.method === "error") {
         if (params.willRetry !== true) {
+          if (active.terminalObserved) return;
+          active.terminalObserved = true;
           approvalRelay.expireTurn(params.threadId, turnId);
           await dynamicToolRelay.expireTurn(currentProviderStreamId, params.threadId, turnId, "turn_failed");
-          activeTurns.delete(key);
+          if (activeTurns.get(key) === active) activeTurns.delete(key);
+          finishFinalResponse(finalResponse, "failed");
         }
         emitEvent({
           type: "runtime_error",
@@ -497,7 +552,7 @@ function createAppServerAdapter({
         });
       }
     } catch (error) {
-      transport?.close(error.message);
+      connection?.close(error.message);
     }
   }
 
@@ -524,7 +579,7 @@ function createAppServerAdapter({
         }
         return;
       }
-      const correlationId = threadId && turnId ? activeTurns.get(turnKey(threadId, turnId)) ?? null : null;
+      const correlationId = threadId && turnId ? activeTurns.get(turnKey(threadId, turnId))?.correlationId ?? null : null;
       const connection = transport;
       return dynamicToolRelay.dispatch({
         providerConnectionId: currentProviderStreamId,
@@ -537,7 +592,7 @@ function createAppServerAdapter({
       validateServerMessage(schema.server_requests, message, "server request");
       const correlationId = activeTurns.get(
         turnKey(message.params.threadId, message.params.turnId)
-      );
+      )?.correlationId;
       if (!correlationId) {
         if (hasPendingTurnStart(message.params.threadId)) {
           queueOrphanFrame(
@@ -574,9 +629,11 @@ function createAppServerAdapter({
     }
   }
 
-  async function flushOrphanFrames(store, key) {
+  async function flushOrphanFrames(store, key, connection = transport, captureFinal = true) {
+    if (transport !== connection) return;
     for (const frame of takeOrphanFrames(store, key)) {
-      if (frame.kind === "notification") await handleNotification(frame.message);
+      if (transport !== connection) break;
+      if (frame.kind === "notification") await handleNotification(frame.message, connection, captureFinal);
       else await Promise.resolve(handleServerRequest(frame.message));
     }
   }
@@ -620,6 +677,7 @@ function createAppServerAdapter({
         // Never replay an operation whose provider outcome is unknown. Retire only the failed
         // connection so the caller observes that failure and a later, explicit operation can
         // initialize a fresh App Server process.
+        disconnectFinalResponses();
         activeTurns.clear();
         threadCorrelations.clear();
         pendingThreadCorrelations.clear();
@@ -650,8 +708,11 @@ function createAppServerAdapter({
       }
     });
     transport = connection;
-    transport.onNotification((message) => { void handleNotification(message); });
+    transport.onNotification((message) => {
+      if (transport === connection) void handleNotification(message, connection);
+    });
     transport.onServerRequest((message) => {
+      if (transport !== connection) return;
       try {
         void Promise.resolve(handleServerRequest(message)).catch((error) => {
           onDiagnostic({ type: "server_request_listener_failed", message: String(error?.message || error).slice(0, 256) });
@@ -833,18 +894,21 @@ function createAppServerAdapter({
       correlationId,
       async () => {
         await ensureInitialized();
+        if (pendingThreadUnsubscribes.has(threadId)) throw new Error("thread unsubscribe is in progress");
+        const connection = transport;
         const requestParams = { ...params, threadId };
         validateRequest("thread/resume", requestParams);
-        pendingThreadCorrelations.add(threadId);
+        pendingThreadCorrelations.set(threadId, (pendingThreadCorrelations.get(threadId) ?? 0) + 1);
         let pendingCorrelation = true;
         try {
-          const result = await transport.request("thread/resume", requestParams);
+          const result = await connection.request("thread/resume", requestParams);
+          if (transport !== connection) throw new Error("Provider connection changed during thread/resume");
           validateResponse("thread/resume", result);
           if (typeof result.thread?.id !== "string" || result.thread.id === "") {
             throw new Error("schema validation failed: thread/resume response missing thread.id");
           }
           threadCorrelations.set(result.thread.id, correlationId);
-          pendingThreadCorrelations.delete(threadId);
+          endPendingThreadResume(threadId);
           pendingCorrelation = false;
           await flushOrphanFrames(orphanThreadFrames, result.thread.id);
           return success("resumeThread", correlationId, {
@@ -866,12 +930,23 @@ function createAppServerAdapter({
             })
           });
         } catch (error) {
-          if (pendingCorrelation) {
-            pendingThreadCorrelations.delete(threadId);
-            takeOrphanFrames(orphanThreadFrames, threadId);
+          if (pendingCorrelation && transport === connection) {
+            endPendingThreadResume(threadId);
+            if (!pendingThreadCorrelations.has(threadId)) takeOrphanFrames(orphanThreadFrames, threadId);
           }
           throw error;
         }
+      }
+    ),
+
+    updateThreadSettings: ({ correlationId, threadId, params = {} }) => run(
+      "updateThreadSettings", correlationId, async () => {
+        await ensureInitialized();
+        const requestParams = { ...params, threadId };
+        validateRequest("thread/settings/update", requestParams);
+        const result = await transport.request("thread/settings/update", requestParams);
+        validateResponse("thread/settings/update", result);
+        return success("updateThreadSettings", correlationId, { thread_id: threadId });
       }
     ),
 
@@ -922,12 +997,15 @@ function createAppServerAdapter({
       }
     ),
 
-    startTurn: ({ correlationId, threadId, input, params = {}, dynamicToolHandlerFactory = null }) => run(
+    // onFinalResponse is in-process and only observes this dispatch. A rejected
+    // start with no accepted identity is reported through the ordinary result.
+    startTurn: ({ correlationId, threadId, input, params = {}, dynamicToolHandlerFactory = null, dynamicToolNames = undefined, onFinalResponse }) => run(
       "startTurn",
       correlationId,
       async () => {
         await ensureInitialized();
-        if (!threadCorrelations.has(threadId)) {
+        const connection = transport;
+        if (!threadCorrelations.has(threadId) || pendingThreadUnsubscribes.has(threadId)) {
           const error = new Error("thread is not loaded in the current Provider connection");
           error.code = "thread_not_loaded_in_provider_connection";
           throw error;
@@ -941,7 +1019,8 @@ function createAppServerAdapter({
               providerConnectionId: currentProviderStreamId,
               correlationId,
               threadId,
-              handlerFactory: dynamicToolHandlerFactory
+              handlerFactory: dynamicToolHandlerFactory,
+              allowedToolNames: dynamicToolNames
             });
           } catch (error) {
             const candidate = String(error?.message || error);
@@ -951,11 +1030,17 @@ function createAppServerAdapter({
             throw error;
           }
         }
+        const finalResponse = typeof onFinalResponse === "function"
+          ? { callback: onFinalResponse, text: null, hasFinalPhase: false, status: null }
+          : null;
+        if (finalResponse) pendingFinalResponses.add(finalResponse);
         beginPendingTurnStart(threadId);
         let pendingStart = true;
         let acceptedReceipt = null;
+        const active = { correlationId, finalResponse, terminalObserved: false };
         try {
-          const result = await transport.request("turn/start", requestParams);
+          const result = await connection.request("turn/start", requestParams);
+          if (transport !== connection) throw new Error("Provider connection changed during turn/start");
           validateResponse("turn/start", result);
           if (typeof result.turn?.id !== "string" || result.turn.id === "") {
             throw new Error("schema validation failed: turn/start response missing turn.id");
@@ -971,8 +1056,16 @@ function createAppServerAdapter({
           if (activeTurns.has(activeTurnKey)) {
             throw new Error("Provider returned a turn identity that is already active");
           }
-          activeTurns.set(activeTurnKey, correlationId);
+          activeTurns.set(activeTurnKey, active);
+          // Capture early notifications in arrival order before an asynchronous
+          // tool commit or replay lets newer notifications reach this turn.
+          if (finalResponse) {
+            for (const frame of orphanTurnFrames.get(activeTurnKey) ?? []) {
+              if (frame.kind === "notification") observeFinalResponse(finalResponse, frame.message);
+            }
+          }
           if (toolReservation) await toolReservation.commit(result.turn.id);
+          if (transport !== connection) throw new Error("Provider connection changed during turn/start");
           endPendingTurnStart(threadId);
           pendingStart = false;
           emitEvent({
@@ -981,8 +1074,8 @@ function createAppServerAdapter({
             thread_id: threadId,
             turn_id: result.turn.id
           });
-          await flushOrphanFrames(orphanTurnFrames, activeTurnKey);
-          if (!hasPendingTurnStart(threadId)) {
+          await flushOrphanFrames(orphanTurnFrames, activeTurnKey, connection, false);
+          if (transport === connection && !hasPendingTurnStart(threadId)) {
             await discardTurnOrphans(threadId, activeTurnKey);
           }
           return success("startTurn", correlationId, {
@@ -996,11 +1089,19 @@ function createAppServerAdapter({
           });
         } catch (error) {
           toolReservation?.cancel();
-          if (!acceptedReceipt && orphanOverflowThreads.has(threadId)) error.outcomeUnknown = true;
-          orphanOverflowThreads.delete(threadId);
-          if (pendingStart) {
-            endPendingTurnStart(threadId);
-            if (!hasPendingTurnStart(threadId)) await discardTurnOrphans(threadId);
+          if (transport === connection) {
+            if (!acceptedReceipt && orphanOverflowThreads.has(threadId)) error.outcomeUnknown = true;
+            orphanOverflowThreads.delete(threadId);
+            if (acceptedReceipt) {
+              active.finalResponse = null;
+              finishFinalResponse(finalResponse, "unknown");
+            } else {
+              pendingFinalResponses.delete(finalResponse);
+            }
+            if (pendingStart) {
+              endPendingTurnStart(threadId);
+              if (!hasPendingTurnStart(threadId)) await discardTurnOrphans(threadId);
+            }
           }
           if (acceptedReceipt) {
             error.dispatchAccepted = true;
@@ -1188,13 +1289,45 @@ function createAppServerAdapter({
       }
     ),
 
-    runtimeInfo: ({ correlationId, probe = false }) => run(
+    runtimeInfo: ({ correlationId, probe = false, includeToolConfiguration = false, includeMcpServerNames = false, cwd = null }) => run(
       "runtimeInfo",
       correlationId,
       async () => {
         const runtime = resolveRuntimeResult();
         const initialized = probe ? await ensureInitialized() : null;
         const models = initialized ? await readModelCatalog() : [];
+        let toolConfiguration;
+        if (includeToolConfiguration || includeMcpServerNames) {
+          await ensureInitialized();
+          const result = await transport.request('config/read', { includeLayers: false, cwd });
+          if (!result || !result.config || typeof result.config !== 'object') throw new Error('runtime_tool_configuration_unavailable');
+          // Return names only, never credentials, commands, endpoints or user config.
+          toolConfiguration = { mcp_server_names: Object.keys(result.config.mcp_servers ?? {}) };
+        }
+        if (includeToolConfiguration) {
+          const paths = typeof cwd === 'string' && /^(?:[a-z]:[\\/]|\\\\)/i.test(cwd) ? path.win32 : path;
+          if (typeof cwd !== 'string' || !paths.isAbsolute(cwd)) throw new Error('runtime_skill_cwd_required');
+          const comparableCwd = value => typeof value === 'string' ? (paths === path.win32 ? paths.resolve(value).toLowerCase() : paths.resolve(value)) : null;
+          const inventory = await transport.request('skills/list', { cwds: [cwd], forceReload: true });
+          const entry = Array.isArray(inventory?.data) ? inventory.data.find(item => comparableCwd(item.cwd) === comparableCwd(cwd)) : null;
+          if (!entry || !Array.isArray(entry.skills)) throw new Error('runtime_skill_inventory_unavailable');
+          toolConfiguration.conversation_disabled_skill_paths = entry.skills.flatMap(skill => {
+            if (typeof skill.path !== 'string' || !paths.isAbsolute(skill.path)) throw new Error('runtime_skill_path_invalid');
+            const relative = paths.relative(cwd, skill.path);
+            const outside = relative === '..' || relative.startsWith('..' + paths.sep) || paths.isAbsolute(relative);
+            // Internal conversation roles use project-local skills, not every
+            // operator/developer skill installed on the user's machine. Preserve
+            // explicit disables too. These overrides are per thread, never saved.
+            return outside || skill.enabled === false ? [skill.path] : [];
+          });
+          toolConfiguration.conversation_skill_catalog = entry.skills.filter(skill => skill.enabled !== false && typeof skill.name === 'string')
+            .map(skill => ({
+              name: skill.name,
+              path: skill.path,
+              description: typeof skill.description === 'string' ? skill.description : '',
+              enabled: true
+            }));
+        }
         return success("runtimeInfo", correlationId, {
           adapter_package: ADAPTER_PACKAGE.name,
           adapter_package_version: ADAPTER_PACKAGE.version,
@@ -1209,7 +1342,8 @@ function createAppServerAdapter({
           platform_os: initialized?.platformOs ?? null,
           user_agent: initialized?.userAgent ?? null,
           provider_connection_id: initialized ? currentProviderStreamId : null,
-          models
+          models,
+          ...toolConfiguration
         });
       }
     ),
@@ -1224,9 +1358,10 @@ function createAppServerAdapter({
         await connection?.shutdown();
         drainConfirmed = true;
       } finally {
-        if (drainConfirmed) {
+        if (drainConfirmed && transport === connection) {
           approvalRelay.reset();
           if (currentProviderStreamId) await dynamicToolRelay.reset(currentProviderStreamId, "provider_stopped");
+          disconnectFinalResponses();
           activeTurns.clear();
           threadCorrelations.clear();
           pendingThreadCorrelations.clear();
@@ -1257,10 +1392,41 @@ function createAppServerAdapter({
     }
   }
 
-  return defineCodexAdapter({
+  const adapter = defineCodexAdapter({
     adapter: "app_server",
     capabilities: APP_SERVER_CAPABILITIES,
     methods
+  });
+  return Object.freeze({
+    ...adapter,
+    async unsubscribeThread({ correlationId, threadId } = {}) {
+      assertCorrelationId(correlationId);
+      return run("unsubscribeThread", correlationId, async () => {
+        if (typeof threadId !== "string" || !threadId) throw new Error("threadId must be a non-empty string");
+        await ensureInitialized();
+        const connection = transport;
+        const prefix = threadKeyPrefix(threadId);
+        if (pendingThreadUnsubscribes.has(threadId) || pendingThreadCorrelations.has(threadId)
+            || hasPendingTurnStart(threadId) || [...activeTurns.keys()].some((key) => key.startsWith(prefix))) {
+          throw new Error("thread has an active turn or subscription change");
+        }
+        pendingThreadUnsubscribes.add(threadId);
+        try {
+          const params = { threadId };
+          validateRequest("thread/unsubscribe", params);
+          const result = await connection.request("thread/unsubscribe", params);
+          validateResponse("thread/unsubscribe", result);
+          if (!["notLoaded", "notSubscribed", "unsubscribed"].includes(result.status)) {
+            throw new Error("schema validation failed: thread/unsubscribe response has invalid status");
+          }
+          if (transport !== connection) throw new Error("Provider connection changed during thread/unsubscribe");
+          threadCorrelations.delete(threadId);
+          return success("unsubscribeThread", correlationId, { thread_id: threadId, subscription_status: result.status });
+        } finally {
+          if (transport === connection) pendingThreadUnsubscribes.delete(threadId);
+        }
+      });
+    }
   });
 }
 

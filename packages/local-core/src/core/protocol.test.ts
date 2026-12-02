@@ -2,6 +2,15 @@ import { describe, expect, test } from 'vitest';
 import { isCoreEvent, isCoreRequest } from './protocol';
 
 describe('Core protocol validation', () => {
+  test('planning request has no arbitrary target or execution controls; role instructions are scoped', () => {
+    const base = { correlationId: 'plan', projectId: 'p1', rootPath: 'C:/project' };
+    const input = { requestId: `REQ-${'a'.repeat(24)}`, expectedRevision: 1, retryOf: null, requestedModel: null, effort: null };
+    expect(isCoreRequest({ ...base, type: 'assistant.planning.start', input })).toBe(true);
+    expect(isCoreRequest({ ...base, type: 'assistant.planning.start', input: { ...input, targetAgentId: 'other' } })).toBe(false);
+    expect(isCoreRequest({ ...base, type: 'assistant.planning.start', input: { ...input, expectedRevision: 0 } })).toBe(false);
+    expect(isCoreRequest({ ...base, type: 'assistant.context.read', targetAgentId: 'p3-coordinator' })).toBe(true);
+    expect(isCoreRequest({ ...base, type: 'assistant.context.read', targetAgentId: '../other' })).toBe(false);
+  });
   test('connection observations are bounded metadata, not fabricated thread notifications', () => {
     const notification = { kind: 'provider_connection', providerConnectionId: 'provider-a', state: 'connected' };
     expect(isCoreEvent({ type: 'runtime.notification', notification })).toBe(true);
@@ -30,8 +39,8 @@ describe('Core protocol validation', () => {
       type: 'runtime.info.result',
       correlationId: 'info-1',
       info: {
-        status: 'not_started', adapter: 'app_server', sdkVersion: '0.144.5', codexVersion: '0.144.5',
-        runtimeVersion: '0.144.5-win32-x64', targetTriple: 'x86_64-pc-windows-msvc',
+        status: 'not_started', adapter: 'app_server', sdkVersion: '0.153.3', codexVersion: '0.153.3',
+        runtimeVersion: '0.153.3-win32-x64', targetTriple: 'x86_64-pc-windows-msvc',
         platformFamily: null, platformOs: null, userAgent: null, providerConnectionId: null, integrity: 'verified',
         models: []
       }

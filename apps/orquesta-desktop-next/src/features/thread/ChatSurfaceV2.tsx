@@ -21,7 +21,7 @@ import {
   Terminal,
   Wrench,
 } from 'lucide-react';
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ApplicationStore } from '../../application/store';
 import type { ApplicationState } from '../../application/state';
 import { compareConversationActivityOrder, compareConversationEntryOrder } from '../../domain/exact-order';
@@ -30,6 +30,7 @@ import {
   conversationActivityStateCopy,
   planStepStatusCopy,
 } from '../../presentation/user-copy';
+import { ChangedFiles, type OpenChangedFile } from './ChangedFiles';
 
 interface ChatSurfaceV2Props {
   state: ApplicationState;
@@ -37,6 +38,7 @@ interface ChatSurfaceV2Props {
   locale: 'ja' | 'en';
   agentLabel: string;
   afterMessages?: ReactNode;
+  onOpenChangedFile?: OpenChangedFile;
 }
 
 export interface ConversationActivityGroup {
@@ -94,6 +96,7 @@ export function conversationMessageToThreadMessage(message: ConversationMessage)
         authorLabel: message.authorLabel,
         evidenceLabel: message.evidenceLabel,
         targetAgentId: message.targetAgentId,
+        orchestrationJson: message.orchestration ? JSON.stringify(message.orchestration) : '',
       },
     },
   };
@@ -317,23 +320,14 @@ function CompactActivityHeader({
   );
 }
 
-function ActivityDetails({ activity, locale }: { activity: ConversationActivity; locale: 'ja' | 'en' }) {
+function ActivityDetails({ activity, locale, onOpenChangedFile }: {
+  activity: ConversationActivity;
+  locale: 'ja' | 'en';
+  onOpenChangedFile?: OpenChangedFile;
+}) {
   if (activity.kind === 'command' || activity.kind === 'tool' || activity.kind === 'diff') return null;
   if (activity.kind === 'file_change') {
-    return (
-      <div className="orquesta-activity-files">
-        {activity.details.changes.slice(0, 8).map((change, index) => (
-          <div key={`${change.path}-${index}`}>
-            <span title={change.path}>{change.path}</span>
-            {change.addedLines > 0 && <b className="is-added">+{change.addedLines}</b>}
-            {change.removedLines > 0 && <b className="is-removed">−{change.removedLines}</b>}
-          </div>
-        ))}
-        {(activity.details.changesTruncated || activity.details.changeCount > 8) && (
-          <p>{locale === 'ja' ? `ほか ${Math.max(0, activity.details.changeCount - 8)} 件` : `${Math.max(0, activity.details.changeCount - 8)} more`}</p>
-        )}
-      </div>
-    );
+    return <ChangedFiles activity={activity} locale={locale} onOpenChangedFile={onOpenChangedFile} />;
   }
   return (
     <div className="orquesta-activity-plan">
@@ -350,7 +344,11 @@ function ActivityDetails({ activity, locale }: { activity: ConversationActivity;
   );
 }
 
-function ActivityItem({ activity, locale }: { activity: ConversationActivity; locale: 'ja' | 'en' }) {
+function ActivityItem({ activity, locale, onOpenChangedFile }: {
+  activity: ConversationActivity;
+  locale: 'ja' | 'en';
+  onOpenChangedFile?: OpenChangedFile;
+}) {
   const outputText = activity.kind === 'command' && activity.details.outputPresent
     ? activity.details.outputText
     : null;
@@ -371,13 +369,19 @@ function ActivityItem({ activity, locale }: { activity: ConversationActivity; lo
   return (
     <article className={`orquesta-activity-item kind-${activity.kind} state-${activity.state}`}>
       <header><CompactActivityHeader activity={activity} locale={locale} /></header>
-      <ActivityDetails activity={activity} locale={locale} />
+      <ActivityDetails activity={activity} locale={locale} onOpenChangedFile={onOpenChangedFile} />
     </article>
   );
 }
 
-function ActivityGroup({ group, locale }: { group: ConversationActivityGroup; locale: 'ja' | 'en' }) {
+function ActivityGroup({ group, locale, onOpenChangedFile }: {
+  group: ConversationActivityGroup;
+  locale: 'ja' | 'en';
+  onOpenChangedFile?: OpenChangedFile;
+}) {
   const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const summary = activityGroupSummary(group, locale);
   const state = groupState(group);
   const hasFileChanges = group.activities.some((activity) => activity.kind === 'file_change');
@@ -389,7 +393,9 @@ function ActivityGroup({ group, locale }: { group: ConversationActivityGroup; lo
       <button
         type="button"
         className="orquesta-activity-group-trigger"
+        ref={triggerRef}
         aria-expanded={expanded}
+        aria-controls={expanded ? detailsId : undefined}
         onClick={() => setExpanded((value) => !value)}
       >
         <span className="orquesta-activity-group-state" aria-hidden="true" />
@@ -399,12 +405,24 @@ function ActivityGroup({ group, locale }: { group: ConversationActivityGroup; lo
       {expanded && (
         <div
           className="orquesta-activity-group-details"
+          id={detailsId}
           role="region"
           aria-label={locale === 'ja' ? '作業の詳細' : 'Work details'}
           tabIndex={0}
+          onKeyDown={(event) => {
+            if (event.key !== 'Escape' || event.defaultPrevented) return;
+            event.stopPropagation();
+            setExpanded(false);
+            triggerRef.current?.focus();
+          }}
         >
           {visibleActivities.map((activity) => (
-            <ActivityItem key={activity.id} activity={activity} locale={locale} />
+            <ActivityItem
+              key={activity.id}
+              activity={activity}
+              locale={locale}
+              onOpenChangedFile={onOpenChangedFile}
+            />
           ))}
         </div>
       )}
@@ -412,7 +430,7 @@ function ActivityGroup({ group, locale }: { group: ConversationActivityGroup; lo
   );
 }
 
-function OrquestaMessage({ locale, agentLabel, state, store }: Pick<ChatSurfaceV2Props, 'locale' | 'agentLabel' | 'state' | 'store'>) {
+function OrquestaMessage({ locale, agentLabel, state, store, onOpenChangedFile }: Omit<ChatSurfaceV2Props, 'afterMessages'>) {
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const messageId = useAuiState((snapshot) => snapshot.message.id);
   const role = useAuiState((snapshot) => snapshot.message.role);
@@ -423,11 +441,12 @@ function OrquestaMessage({ locale, agentLabel, state, store }: Pick<ChatSurfaceV
   if (activityGroup) {
     return (
       <MessagePrimitive.Root className="orquesta-thread-activity" role="article" aria-label={activityGroupSummary(activityGroup, locale)}>
-        <ActivityGroup group={activityGroup} locale={locale} />
+        <ActivityGroup group={activityGroup} locale={locale} onOpenChangedFile={onOpenChangedFile} />
       </MessagePrimitive.Root>
     );
   }
   const projectedMessage = state.messages.find((message) => message.id === messageId) ?? null;
+  const handoff = projectedMessage?.orchestration;
   const evidenceLabel = customString(custom, 'evidenceLabel');
   const activeExecution = state.selectedAgentId ? state.executions[state.selectedAgentId] ?? null : null;
   const hasActiveTurn = Boolean(activeExecution?.threadId && activeExecution.turnId
@@ -444,17 +463,31 @@ function OrquestaMessage({ locale, agentLabel, state, store }: Pick<ChatSurfaceV
     }
   };
   const visualRole = role === 'assistant' ? 'agent' : role;
-  const roleLabel = role === 'user' ? (locale === 'ja' ? '自分のメッセージ' : 'Your message')
+  const sourceLabel = handoff?.senderAgentId === 'p3-assistant' ? (locale === 'ja' ? 'アシスタント' : 'Assistant')
+    : handoff?.senderAgentId === 'p3-coordinator' ? (locale === 'ja' ? '統括者' : 'Coordinator') : handoff?.senderLabel;
+  const roleLabel = handoff ? `${sourceLabel} ${locale === 'ja' ? 'からの連絡' : 'message'}` : role === 'user' ? (locale === 'ja' ? '自分のメッセージ' : 'Your message')
     : role === 'system' ? (locale === 'ja' ? 'システムメッセージ' : 'System message')
       : (locale === 'ja' ? `${agentLabel}の応答` : `${agentLabel} response`);
   return (
     <MessagePrimitive.Root
-      className={`orquesta-thread-message role-${visualRole}${messageStatus === 'running' ? ' is-streaming' : ''}`}
+      className={`orquesta-thread-message role-${visualRole}${handoff ? ` orchestration-${handoff.kind}` : ''}${messageStatus === 'running' ? ' is-streaming' : ''}`}
       role="article"
       aria-label={roleLabel}
     >
       <div className="orquesta-thread-bubble">
-        <MessagePrimitive.Content />
+        {handoff && <small className="message-sender">{sourceLabel}{handoff.kind === 'result' ? (locale === 'ja' ? 'からの結果報告' : ' · Result') : ''}</small>}
+        {!handoff && role === 'user' && (state.selectedAgentId === 'p3-coordinator' || state.selectedAgentId?.startsWith('p3-specialist-')) && <small className="message-sender">{locale === 'ja' ? '自分' : 'You'}</small>}
+        {handoff?.kind === 'handoff' ? <details className="message-handoff"><summary>{handoff.title}</summary><div><MessagePrimitive.Content /></div></details> : <MessagePrimitive.Content />}
+        {handoff?.work?.haltReason && <p className="message-sender">{handoff.work.haltReason === 'user_input'
+          ? (locale === 'ja' ? 'ここから先は確認が必要なため、作業を止めています。' : 'Work is paused pending clarification.')
+          : (locale === 'ja' ? '以前の確認には修正を再開するための具体的な指示がありません。' : 'The earlier review has no actionable instructions to resume correction.')}</p>}
+        {handoff?.work?.result && <details className="message-result-details"><summary>{locale === 'ja' ? '成果物と確認内容' : 'Artifacts and checks'}</summary>
+          {handoff.work.usage && <p className="message-sender">{locale === 'ja'
+            ? `作業 ${handoff.work.usage.workTurns}回 · 結果確認 ${handoff.work.usage.reviewTurns}回 · 修正 ${handoff.work.usage.revisions}回`
+            : `Work turns: ${handoff.work.usage.workTurns} · Reviews: ${handoff.work.usage.reviewTurns} · Revisions: ${handoff.work.usage.revisions}`}</p>}
+          <ul>{handoff.work.result.artifacts.map(file => <li key={file.path}><code>{file.path}</code></li>)}</ul>
+          <ul>{handoff.work.result.checks.map((check, index) => <li key={index}>{check}</li>)}</ul>
+        </details>}
         {messageStatus === 'running' && (
           <span className="orquesta-thread-stream-state" role="status">
             <i aria-hidden="true" />{locale === 'ja' ? '応答中' : 'Responding'}
@@ -477,7 +510,7 @@ function OrquestaMessage({ locale, agentLabel, state, store }: Pick<ChatSurfaceV
                   ? (locale === 'ja' ? 'コピー失敗' : 'Copy failed')
                   : (locale === 'ja' ? 'コピー' : 'Copy')}
             </button>
-            {role === 'user' && (
+            {role === 'user' && !handoff && (
               <button
                 type="button"
                 role="menuitem"
@@ -494,7 +527,7 @@ function OrquestaMessage({ locale, agentLabel, state, store }: Pick<ChatSurfaceV
   );
 }
 
-export function ChatSurfaceV2({ state, store, locale, agentLabel, afterMessages }: ChatSurfaceV2Props) {
+export function ChatSurfaceV2({ state, store, locale, agentLabel, afterMessages, onOpenChangedFile }: ChatSurfaceV2Props) {
   const [historyAnchorPending, setHistoryAnchorPending] = useState(false);
   const activeAgentId = state.selectedAgentId;
   const running = state.messages.some((message) => message.role === 'agent' && message.status === 'running');
@@ -547,8 +580,8 @@ export function ChatSurfaceV2({ state, store, locale, agentLabel, afterMessages 
   activeAgentRef.current = activeAgentId;
   const lastAgentRef = useRef<string | null>(null);
   const lastMessageCountRef = useRef(0);
-  const messageViewRef = useRef({ locale, agentLabel, state, store });
-  messageViewRef.current = { locale, agentLabel, state, store };
+  const messageViewRef = useRef({ locale, agentLabel, state, store, onOpenChangedFile });
+  messageViewRef.current = { locale, agentLabel, state, store, onOpenChangedFile };
   const Message = useCallback(() => <OrquestaMessage {...messageViewRef.current} />, []);
   const components = useMemo(() => ({ Message }), [Message]);
   const loadOlder = useCallback(async () => {

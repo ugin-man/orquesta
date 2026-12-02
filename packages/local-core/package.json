@@ -12,12 +12,14 @@
     "typecheck": "node ../../apps/orquesta-desktop-next/scripts/run-desktop-lifecycle.mjs typecheck:local-core"
   },
   "dependencies": {
-    "@openai/codex-sdk": "0.144.5",
+    "@openai/codex-sdk": "0.153.3",
     "@orquesta/business-orchestrator": "file:../business-orchestrator",
     "@orquesta/codex-adapter": "file:../codex-adapter",
     "@orquesta/contracts": "file:../contracts",
+    "@orquesta/context-compiler": "file:../context-compiler",
     "@orquesta/event-store": "file:../event-store",
-    "@orquesta/execution-kernel": "file:../execution-kernel"
+    "@orquesta/execution-kernel": "file:../execution-kernel",
+    "@orquesta/project-structure": "file:../project-structure"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

@@ -156,6 +156,15 @@ function defineCodexAdapter({ adapter, capabilities, methods }) {
     };
   }
 
+  // Experimental App Server extension. Other adapters need not pretend to
+  // support it; callers check its presence before applying thread settings.
+  if (typeof methods.updateThreadSettings === 'function') {
+    defined.updateThreadSettings = async (input = {}) => {
+      assertCorrelationId(input.correlationId);
+      return methods.updateThreadSettings(input);
+    };
+  }
+
   return deepFreeze(defined);
 }
 

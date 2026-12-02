@@ -32,6 +32,17 @@ function failure(code) {
   };
 }
 
+function selectedToolNames(value) {
+  // Existing attachment callers keep their original one-tool boundary.
+  const names = value === undefined ? [TOOL_NAME] : value;
+  if (!Array.isArray(names) || names.length === 0 || names.length > 32
+    || names.some((name) => typeof name !== "string" || !/^[a-zA-Z][a-zA-Z0-9_]{0,127}$/.test(name))
+    || new Set(names).size !== names.length) {
+    throw new TypeError("dynamic tool allowlist is invalid");
+  }
+  return new Set(names);
+}
+
 function validResponse(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)
       || typeof value.success !== "boolean" || !Array.isArray(value.contentItems)
@@ -71,7 +82,7 @@ function createDynamicToolRelay({
     return { accepted: true, state };
   }
 
-  function register({ providerConnectionId, correlationId, threadId, turnId, handler }) {
+  function register({ providerConnectionId, correlationId, threadId, turnId, handler, allowedToolNames }) {
     if (![providerConnectionId, correlationId, threadId, turnId].every((value) => bounded(value))) {
       throw new TypeError("dynamic tool turn scope is invalid");
     }
@@ -81,15 +92,17 @@ function createDynamicToolRelay({
     if (retiringProviders.has(providerConnectionId)) throw new Error("dynamic tool provider connection is retiring");
     const key = turnKey(providerConnectionId, correlationId, threadId, turnId);
     if (turns.has(key)) throw new Error("dynamic tool turn handler is already registered");
-    turns.set(key, { providerConnectionId, correlationId, threadId, turnId, handler });
+    const tools = selectedToolNames(allowedToolNames);
+    turns.set(key, { providerConnectionId, correlationId, threadId, turnId, handler, tools });
   }
 
-  function reserve({ providerConnectionId, correlationId, threadId, handlerFactory }) {
+  function reserve({ providerConnectionId, correlationId, threadId, handlerFactory, allowedToolNames }) {
     if (![providerConnectionId, correlationId, threadId].every((value) => bounded(value))
       || typeof handlerFactory !== "function") {
       throw new TypeError("dynamic tool reservation is invalid");
     }
     if (retiringProviders.has(providerConnectionId)) throw new Error("dynamic tool provider connection is retiring");
+    const tools = selectedToolNames(allowedToolNames);
     if (typeof handlerFactory.preflight === "function") handlerFactory.preflight();
     const key = reservationKey(providerConnectionId, correlationId, threadId);
     if (reservations.has(key)) throw new Error("dynamic tool turn reservation is already registered");
@@ -112,7 +125,7 @@ function createDynamicToolRelay({
           if (!handler || typeof handler.handle !== "function" || typeof handler.expire !== "function") {
             throw new TypeError("dynamic tool handler is invalid");
           }
-          turns.set(exactKey, { providerConnectionId, correlationId, threadId, turnId, handler });
+          turns.set(exactKey, { providerConnectionId, correlationId, threadId, turnId, handler, tools });
           reservations.delete(key);
           entry.state = "committed";
         } catch (error) {
@@ -170,11 +183,12 @@ function createDynamicToolRelay({
       const params = message?.params;
       if (message?.method !== "item/tool/call" || !params || typeof params !== "object" || Array.isArray(params)
         || !bounded(params.threadId) || !bounded(params.turnId) || !bounded(params.callId)
-        || params.tool !== TOOL_NAME || !Object.hasOwn(params, "arguments") || !bounded(correlationId)) {
+        || !bounded(params.tool, 128) || !Object.hasOwn(params, "arguments") || !bounded(correlationId)) {
         throw new Error("dynamic_tool_scope_invalid");
       }
       const entry = turns.get(turnKey(providerConnectionId, correlationId, params.threadId, params.turnId));
       if (!entry) throw new Error("dynamic_tool_handler_missing");
+      if (!entry.tools.has(params.tool)) throw new Error("dynamic_tool_not_allowed");
       const handled = await entry.handler.handle({
         method: message.method,
         tool: params.tool,

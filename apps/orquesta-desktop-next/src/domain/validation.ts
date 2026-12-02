@@ -586,6 +586,37 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
         completedAt: typeof run.completedAt === 'string' ? run.completedAt : null,
         errorMessage: typeof run.errorMessage === 'string' ? run.errorMessage : null,
       })) : [];
+  const projectMap: WorkspaceSnapshot['projectMap'] = isRecord(value.projectMap) ? {
+    filesSource: value.projectMap.filesSource === 'filesystem' ? 'filesystem' : 'inventory',
+    filesPartial: value.projectMap.filesPartial === true || (Array.isArray(value.projectMap.files) && value.projectMap.files.length > 10_000),
+    testFiles: isRecord(value.projectMap.testFiles) && nonNegativeInteger(value.projectMap.testFiles.count)
+      ? { count: value.projectMap.testFiles.count, evidenceRefs: Array.isArray(value.projectMap.testFiles.evidenceRefs)
+          ? value.projectMap.testFiles.evidenceRefs.filter((ref): ref is string => typeof ref === 'string').slice(0, 8) : [] }
+      : null,
+    files: Array.isArray(value.projectMap.files) ? value.projectMap.files.filter(isRecord).slice(0, 10_000).flatMap((entry) => (
+      nonEmptyText(entry.path, 4_096) && ['file', 'directory'].includes(String(entry.kind))
+        ? [{ path: entry.path, kind: entry.kind as 'file' | 'directory', ...(entry.kind === 'file' && entry.testFile === true ? { testFile: true } : {}) }]
+        : []
+    )) : [],
+    activities: Array.isArray(value.projectMap.activities) ? value.projectMap.activities.filter(isRecord).slice(0, 4_096).flatMap((entry) => {
+      if (!nonEmptyText(entry.id, 256) || !nonEmptyText(entry.kind, 128) || !nonEmptyText(entry.title, 1_024)) return [];
+      return [{
+        id: entry.id,
+        kind: entry.kind,
+        title: entry.title,
+        createdAt: typeof entry.createdAt === 'string' ? entry.createdAt : null,
+        source: typeof entry.source === 'string' ? entry.source : null,
+        actor: typeof entry.actor === 'string' ? entry.actor : null,
+        evidenceRefs: Array.isArray(entry.evidenceRefs) ? entry.evidenceRefs.filter((item): item is string => typeof item === 'string').slice(0, 256) : [],
+        links: Array.isArray(entry.links) ? entry.links.filter(isRecord).slice(0, 64).flatMap((link) => (
+          nonEmptyText(link.label, 256) && nonEmptyText(link.href, 4_096) && /^https?:\/\//i.test(link.href)
+            ? [{ label: link.label, href: link.href }] : []
+        )) : [],
+        planStatus: typeof entry.planStatus === 'string' ? entry.planStatus : null,
+        supersedes: Array.isArray(entry.supersedes) ? entry.supersedes.filter((item): item is string => typeof item === 'string').slice(0, 256) : [],
+      }];
+    }) : [],
+  } : undefined;
   return {
     project: {
       ...baseProject,
@@ -612,6 +643,12 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
       createdAt: typeof event.createdAt === 'string' ? event.createdAt : '',
     })) : [],
     inspectionRuns: inspections,
+    projectMap,
+    availableSkills: Array.isArray(value.availableSkills) ? value.availableSkills.filter(isRecord).flatMap(skill => (
+      skill.enabled === true && nonEmptyText(skill.id, 256) && nonEmptyText(skill.name, 1_024) && typeof skill.description === 'string'
+        ? [{ id: skill.id, name: skill.name, description: skill.description, enabled: true as const,
+          ...(Array.isArray(skill.cues) && { cues: skill.cues.filter((cue): cue is string => nonEmptyText(cue, 96)) }) }] : []
+    )) : undefined,
   };
 }
 
@@ -1316,6 +1353,8 @@ function parseProjectionMessage(message: unknown, targetAgentId: string): Conver
   return {
     id: message.messageId,
     role,
+    threadId: message.threadId,
+    turnId: message.turnId,
     targetAgentId: typeof message.targetAgentId === 'string' ? message.targetAgentId : targetAgentId,
     authorLabel: role === 'user' ? 'You' : targetAgentId,
     text: message.text,

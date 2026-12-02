@@ -2,7 +2,7 @@ const readline = require("node:readline");
 
 function thread(id) {
   return {
-    cliVersion: "0.144.5",
+    cliVersion: "0.153.3",
     createdAt: 1,
     cwd: process.cwd(),
     ephemeral: false,

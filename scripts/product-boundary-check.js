@@ -11,14 +11,14 @@ const workspacePackages = {
   "packages/contracts": { version: "0.5.0-next.0", dependencies: {} },
   "packages/event-store": { version: "0.5.0-next.0", dependencies: { "@orquesta/contracts": "*" } },
   "packages/business-orchestrator": { version: "0.5.0-preview.0", dependencies: { "@orquesta/contracts": "*" } },
-  "packages/codex-adapter": { version: "0.5.0-next.0", dependencies: { "@openai/codex-sdk": "0.144.5" } },
+  "packages/codex-adapter": { version: "0.5.0-next.0", dependencies: { "@openai/codex-sdk": "0.153.3" } },
   "packages/context-compiler": { version: "0.5.0-next.0", dependencies: { "@orquesta/contracts": "*" } },
   "packages/execution-kernel": { version: "0.5.0-next.0", dependencies: { "@orquesta/codex-adapter": "*", "@orquesta/contracts": "*" } },
   "packages/project-structure": { version: "0.5.0-next.0", dependencies: { "@orquesta/contracts": "*" } },
   "packages/local-core": {
     version: "0.5.0-next.0",
     dependencies: {
-      "@openai/codex-sdk": "0.144.5",
+      "@openai/codex-sdk": "0.153.3",
       "@orquesta/business-orchestrator": "file:../business-orchestrator",
       "@orquesta/codex-adapter": "file:../codex-adapter",
       "@orquesta/contracts": "file:../contracts",
@@ -151,7 +151,7 @@ function hasRegistryIntegrity(entry) {
 }
 
 function isAllowedCodexDependency(packagePath, entry) {
-  const version = "0.144.5";
+  const version = "0.153.3";
   if (!entry || !hasRegistryIntegrity(entry)) return false;
   if (packagePath === "node_modules/@openai/codex-sdk") {
     return entry.version === version

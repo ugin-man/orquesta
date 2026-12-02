@@ -546,6 +546,36 @@ describe('TauriDesktopClient native bridge and lifecycle fences', () => {
     await client.dispose();
   });
 
+  test('uses the real single-field sidecar response shape for assistant context and request intake', async () => {
+    const transport = new FakeTransport();
+    const client = new TauriDesktopClient(transport, { current: SESSION_ID, previous: PREVIOUS_SESSION_ID });
+    const bootstrap = await client.bootstrap();
+    const authority = runtimeAuthorityFrom(bootstrap.status)!;
+    const view = { initialized: true, projectId: PROJECT_ID, agentId: 'p3-assistant',
+      instructions: { text: '', revision: 'a', status: 'present', path: 'USER_INSTRUCTIONS.md' },
+      savedRevision: 'a', appliedRevision: null, appliedAt: null, applicationState: 'not_started', sources: [] };
+    transport.runtimeCallResponse = Promise.resolve({ schemaVersion: 1, result: view });
+    await expect(client.assistantContext(authority, { action: 'initialize' })).resolves.toEqual(view);
+    expect(inputOf(transport.calls.at(-1)?.args)).toMatchObject({
+      projectId: PROJECT_ID, method: 'assistant.initialize', params: { projectId: PROJECT_ID },
+    });
+    transport.runtimeCallResponse = Promise.resolve({ schemaVersion: 1, result: [] });
+    await expect(client.assistantRequests(authority)).resolves.toEqual([]);
+    const planningInput = { requestId: `REQ-${'a'.repeat(24)}`, expectedRevision: 1, retryOf: null, requestedModel: null, effort: null };
+    await expect(client.startAssignmentPlanning(authority, planningInput)).resolves.toEqual([]);
+    expect(inputOf(transport.calls.at(-1)?.args)).toMatchObject({ method: 'assistant.planning.start', params: { projectId: PROJECT_ID, input: planningInput } });
+    const correction = { id: planningInput.requestId, revision: 1, status: 'confirmed', executionState: 'revising',
+      execution: { id: 'EXEC-correction', state: 'revising', attempt: 1, maxRevisions: 2 } };
+    transport.runtimeCallResponse = Promise.resolve({ schemaVersion: 1, result: [correction] });
+    await expect(client.assistantRequests(authority)).resolves.toEqual([correction]);
+    transport.runtimeCallResponse = Promise.resolve({ schemaVersion: 1, result: { ...view, agentId: 'p3-coordinator' } });
+    await expect(client.assistantContext(authority, { action: 'read', targetAgentId: 'p3-coordinator' })).resolves.toMatchObject({ agentId: 'p3-coordinator' });
+    expect(inputOf(transport.calls.at(-1)?.args)).toMatchObject({ params: { targetAgentId: 'p3-coordinator' } });
+    transport.runtimeCallResponse = Promise.resolve({ schemaVersion: 1, result: { ...view, projectId: 'wrong-project' } });
+    await expect(client.assistantContext(authority, { action: 'read' })).rejects.toThrow('Assistant context response is invalid');
+    await client.dispose();
+  });
+
   test('reads the live composer model catalog without project runtime authority', async () => {
     const transport = new FakeTransport();
     const client = new TauriDesktopClient(transport, { current: SESSION_ID, previous: PREVIOUS_SESSION_ID });

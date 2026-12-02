@@ -113,6 +113,16 @@ async function initializedOwner(): Promise<{ rootPath: string; store: SessionBin
 }
 
 describe('SessionBindingStore', () => {
+  test('admits an assistant conversation without a fake placement task or model handoff turn', async () => {
+    const rootPath = await project(); const store = sessionStore();
+    await store.initializeFresh({ rootPath, projectId: 'project-a' });
+    const accepted = await store.upsertAssistantConversation({ rootPath, projectId: 'project-a', expectedRevision: 0,
+      sessionId: 'assistant-session', agentId: 'p3-assistant', threadId: 'assistant-thread', acceptedAt: initialAcceptedAt,
+      runtimeAuthorityId: 'runtime-authority-a', visibility: 'desktop_only', attachmentToolState: 'supported' });
+    expect(accepted.state.sessions[0]).toMatchObject({ profile_id: 'p3:assistant:v1', handoff_turn_id: null,
+      task_id: null, placement_intent_id: null, provisioning_request_id: null, binding_status: 'bound', ownership_status: 'owner' });
+    expect(validateContract('session-binding-state-v1', accepted.state).ok).toBe(true);
+  });
   test('does not create state until explicit initialization and initializes idempotently', async () => {
     const rootPath = await project();
     const store = sessionStore();

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 const { resolveBundledCodexRuntime } = require('../../../packages/codex-adapter/src');
 
-export const PINNED_CODEX_VERSION = '0.144.5';
+export const PINNED_CODEX_VERSION = '0.153.3';
 const SCRIPT_DIRECTORY = dirname(fileURLToPath(import.meta.url));
 export const BUNDLED_SDK_PACKAGE_ROOT = resolve(
   SCRIPT_DIRECTORY,

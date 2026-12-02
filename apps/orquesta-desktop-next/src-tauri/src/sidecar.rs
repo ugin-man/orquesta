@@ -2581,6 +2581,13 @@ mod dispatch_settlement_tests {
             .expect("persist Accepted");
 
         let recovery = Arc::new(Mutex::new(recovery));
+        // A fully absent attachment is an already-completed idempotent cleanup.
+        // Leave the payload without metadata to exercise the actual failure case.
+        let untracked_payload = paths
+            .attachments
+            .join("55555555-5555-4555-8555-555555555555");
+        std::fs::write(&untracked_payload, b"untracked fixture payload")
+            .expect("leave payload without store metadata");
         let error = reconcile_attachment_terminal_from_projection_under_dispatch(
             &projection,
             &attachments,
@@ -2599,6 +2606,20 @@ mod dispatch_settlement_tests {
                 .phase,
             DispatchPhase::CleanupPending
         );
+        assert!(untracked_payload.exists());
+        std::fs::remove_file(&untracked_payload).expect("finish fixture cleanup");
+        assert_eq!(
+            reconcile_attachment_terminal_from_projection_under_dispatch(
+                &projection,
+                &attachments,
+                &recovery,
+                Some("project-a"),
+            )
+            .await
+            .expect("an already absent payload can complete cleanup idempotently"),
+            vec!["message-terminal-race"]
+        );
+        assert!(recovery.lock().await.current_private_for_project("project-a").is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 }

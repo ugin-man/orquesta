@@ -12,7 +12,7 @@ import {
 } from '../scripts/p2-006-live-attachment-canary.mjs';
 
 const TEST_RUNTIME_ATTESTATION = Object.freeze({
-  version: '0.144.5',
+  version: '0.153.3',
   executableSha256: 'a'.repeat(64),
   executableSha256Verified: true,
   contractRef: 'codex-runtime/runtime-manifest.json#schemaVersion=1',
@@ -207,7 +207,7 @@ describe('P2-006 attachment canary harness unit', () => {
       mkdirSync(dirname(manifestPath), { recursive: true });
       writeFileSync(manifestPath, JSON.stringify({
         schemaVersion: 1,
-        packages: [{ directory: 'codex-sdk', name: '@openai/codex-sdk', version: '0.144.5' }],
+        packages: [{ directory: 'codex-sdk', name: '@openai/codex-sdk', version: '0.153.3' }],
         files: [],
       }));
       writeFileSync(receiptPath, JSON.stringify(receipt));
@@ -491,7 +491,7 @@ describe('P2-006 attachment canary harness unit', () => {
       sdkPackageRoot: 'C:\\fixture\\node_modules\\@openai\\codex-sdk',
       manifestPath: 'C:\\fixture\\runtime-manifest.json',
       runtimeResolver: () => ({
-        sdk_version: '0.144.5', codex_version: '0.144.5',
+        sdk_version: '0.153.3', codex_version: '0.153.3',
         runtime_package: '@openai/codex-win32-x64',
         target_triple: 'x86_64-pc-windows-msvc',
         executable_path: 'C:\\fixture\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe',
@@ -507,14 +507,14 @@ describe('P2-006 attachment canary harness unit', () => {
     });
     expect(hashedPath).toContain('codex.exe');
     expect(attestation).toMatchObject({
-      version: '0.144.5', executableSha256: actualSha256,
+      version: '0.153.3', executableSha256: actualSha256,
       executableSha256Verified: true,
     });
   });
 
   it('rejects a resolver-selected executable whose measured hash differs from the manifest', () => {
     const runtime = {
-      sdk_version: '0.144.5', codex_version: '0.144.5',
+      sdk_version: '0.153.3', codex_version: '0.153.3',
       runtime_package: '@openai/codex-win32-x64',
       target_triple: 'x86_64-pc-windows-msvc',
       executable_path: 'C:\\fixture\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe',

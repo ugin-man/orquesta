@@ -34,6 +34,8 @@ import { PROJECT_STORAGE, projectStoragePath } from './project-storage-layout';
 import { readRuntimeBindingEvidence } from './runtime-binding-store';
 import { SessionBindingStore } from './session-binding-store';
 import { PlacementTaskPort } from './placement-task-port';
+import { readProjectActivities } from '@orquesta/project-structure/src/activity-ledger.js';
+import { testFileEvidence } from '@orquesta/project-structure/src/project-file-inventory.js';
 
 type JsonObject = Record<string, unknown>;
 
@@ -59,6 +61,7 @@ export interface RepositoryDocuments {
   migrationPlan?: unknown;
   migrationResult?: unknown;
   events?: unknown[];
+  projectActivities?: unknown;
 }
 
 export interface SnapshotProjectionInput {
@@ -141,6 +144,48 @@ function structureSource(row: JsonObject): ProjectStructureSourceUi | null {
     lifecycle: structureLifecycle(row.lifecycle),
     authority: string(row.authority) ?? 'unknown',
     readPolicy: string(row.read_policy) ?? 'unknown'
+  };
+}
+
+function projectMap(documents: RepositoryDocuments) {
+  const files = rows(documents.structureInventory, 'files')
+    .flatMap((entry) => {
+      const sourceRef = string(entry.source_ref);
+      if (!sourceRef) return [];
+      return [{ path: sourceRef, kind: 'file' as const }];
+    })
+    .sort((left, right) => left.path.localeCompare(right.path));
+  const activities = (Array.isArray(documents.projectActivities) ? documents.projectActivities : [])
+    .flatMap((value) => {
+      const entry = object(value);
+      const id = string(entry?.id);
+      const title = string(entry?.title);
+      if (!entry || !id || !title) return [];
+      const source = object(entry.source ?? entry.source_ref);
+      const author = entry.author ?? entry.agent;
+      const causalLinks = rows(entry, 'causal_links');
+      const createdAt = string(entry.created_at);
+      return [{
+        id, kind: string(entry.kind) ?? 'record', title,
+        source: string(source?.message_ref) ?? string(source?.conversation_ref),
+        actor: string(author) ?? string(object(author)?.agent_id), evidenceRefs: stringArray(entry.evidence_refs),
+        links: rows(entry, 'links').flatMap(link => {
+          const href = string(link.href);
+          const label = string(link.label);
+          return href && label && /^https?:\/\//i.test(href) ? [{ label, href }] : [];
+        }),
+        planStatus: string(entry.plan_status),
+        supersedes: causalLinks.filter((link) => string(link.relationship) === 'supersedes').flatMap((link) => string(link.activity_id) ?? []),
+        createdAt
+      }];
+    })
+    .sort((left, right) => (left.createdAt ?? '').localeCompare(right.createdAt ?? '') || left.id.localeCompare(right.id));
+  return {
+    files,
+    filesSource: 'inventory' as const,
+    activities,
+    testFiles: Array.isArray(object(documents.structureInventory)?.files)
+      ? testFileEvidence(files) : null
   };
 }
 
@@ -1136,6 +1181,7 @@ export function projectSnapshotFromDocuments({ rootPath, projectId, documents, n
     recentEvents,
     organization: organization.snapshot,
     projectStructure: projectStructure(documents),
+    projectMap: projectMap(documents),
     inspectionTemplates: inspections.templates,
     inspectionRuns: inspections.runs
   };
@@ -1248,7 +1294,8 @@ export async function readRepositorySnapshot(
   const migrationResult = migrationPlanId
     ? await readBoundedJson(await confinedFile(root, path.join('.orquesta', 'project', 'migrations', 'applied', migrationPlanId, 'result.json')), false)
     : undefined;
-  return projectSnapshotFromDocuments({
+  const projectActivities = await readProjectActivities(root);
+  const snapshot = projectSnapshotFromDocuments({
     rootPath: root,
     projectId: effectiveProjectId,
     now: options.now,
@@ -1262,7 +1309,35 @@ export async function readRepositorySnapshot(
       runtimeBinding: runtimeEvidence.binding,
       questions, userTasks, userActions, dashboardActions,
       incidents, incidentCandidates, incidentClusters, inspectionRuns,
-      structureInventory, structureAudit, initialContextView, migrationPlan, migrationResult, events
+      structureInventory, structureAudit, initialContextView, migrationPlan, migrationResult, events, projectActivities
     }
   });
+  if (await new CoordinatorContextStore().initialized(root, effectiveProjectId)) {
+    for (const agent of snapshot.agents) {
+      const profile = await readSpecialistProfile(root, agent.id);
+      if (!profile) continue;
+      agent.displayName = profile.displayName ?? agent.displayName;
+      agent.assignedByAgentId = P3_COORDINATOR_ID;
+    }
+    snapshot.agents.unshift({ id: P3_COORDINATOR_ID, displayName: '統括者', role: 'coordinator',
+      roleSummary: '依頼の設計と分担', iconKey: 'workflow', status: 'standby', statusEvidence: 'proven',
+      currentTaskId: null, currentTaskTitle: null, assignedByAgentId: P3_ASSISTANT_ID,
+      blockedReason: null, waitingOn: null, contextScope: 'request + own context', requiredReadingCount: 5,
+      expectedArtifact: 'Assignment proposal', lastEvidenceAt: null, lastHeartbeatAt: null, recentEvidence: [], history: [], forbiddenActions: ['Direct implementation', 'Native agent creation'],
+    });
+  }
+  if (await new AssistantContextStore().initialized(root, effectiveProjectId)) {
+    snapshot.agents.unshift({ id: P3_ASSISTANT_ID, displayName: 'アシスタント', role: 'assistant',
+      roleSummary: '相談と依頼の整理', iconKey: 'message-circle', status: 'standby', statusEvidence: 'proven',
+      currentTaskId: null, currentTaskTitle: null, assignedByAgentId: null,
+      blockedReason: null, waitingOn: null, contextScope: 'project + own context', requiredReadingCount: 5,
+      expectedArtifact: null, lastEvidenceAt: null, lastHeartbeatAt: null, recentEvidence: [], history: [], forbiddenActions: ['Direct implementation', 'Native agent creation'],
+    });
+    snapshot.project.agentCount = snapshot.agents.length;
+  }
+  return snapshot;
 }
+import { AssistantContextStore } from './assistant-context-store';
+import { P3_ASSISTANT_ID, P3_COORDINATOR_ID } from '../contracts/p3-assistant';
+import { CoordinatorContextStore } from './coordinator-planning';
+import { readSpecialistProfile } from './luca-specialist-provisioner';

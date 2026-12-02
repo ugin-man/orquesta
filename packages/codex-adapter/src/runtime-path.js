@@ -1,42 +1,42 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-const PINNED_CODEX_VERSION = "0.144.5";
+const PINNED_CODEX_VERSION = "0.153.3";
 
 const RUNTIME_TARGETS = Object.freeze({
   "linux:x64": Object.freeze({
     packageName: "@openai/codex-linux-x64",
-    packageVersion: "0.144.5-linux-x64",
+    packageVersion: "0.153.3-linux-x64",
     targetTriple: "x86_64-unknown-linux-musl",
     executableName: "codex"
   }),
   "linux:arm64": Object.freeze({
     packageName: "@openai/codex-linux-arm64",
-    packageVersion: "0.144.5-linux-arm64",
+    packageVersion: "0.153.3-linux-arm64",
     targetTriple: "aarch64-unknown-linux-musl",
     executableName: "codex"
   }),
   "darwin:x64": Object.freeze({
     packageName: "@openai/codex-darwin-x64",
-    packageVersion: "0.144.5-darwin-x64",
+    packageVersion: "0.153.3-darwin-x64",
     targetTriple: "x86_64-apple-darwin",
     executableName: "codex"
   }),
   "darwin:arm64": Object.freeze({
     packageName: "@openai/codex-darwin-arm64",
-    packageVersion: "0.144.5-darwin-arm64",
+    packageVersion: "0.153.3-darwin-arm64",
     targetTriple: "aarch64-apple-darwin",
     executableName: "codex"
   }),
   "win32:x64": Object.freeze({
     packageName: "@openai/codex-win32-x64",
-    packageVersion: "0.144.5-win32-x64",
+    packageVersion: "0.153.3-win32-x64",
     targetTriple: "x86_64-pc-windows-msvc",
     executableName: "codex.exe"
   }),
   "win32:arm64": Object.freeze({
     packageName: "@openai/codex-win32-arm64",
-    packageVersion: "0.144.5-win32-arm64",
+    packageVersion: "0.153.3-win32-arm64",
     targetTriple: "aarch64-pc-windows-msvc",
     executableName: "codex.exe"
   })

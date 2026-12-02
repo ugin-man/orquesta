@@ -1,0 +1,12 @@
+# Orquesta compares these contracts and their generated bindings byte for byte.
+/packages/contracts/schemas/*.schema.json text eol=lf
+/orquesta/schemas/*.schema.json text eol=lf
+/packages/contracts/src/organization-v3-contracts.generated.d.ts text eol=lf
+/orquesta/references/desktop-operation-catalog.generated.json text eol=lf
+/orquesta/references/organization-agent-placement-persistent-v1.schema.json text eol=lf
+/orquesta/references/organization-agent-placement-persistent-v1.md text eol=lf
+/packages/contracts/desktop/native-bridge-manifest.v1.json text eol=lf
+/packages/contracts/desktop/fixtures/native-bridge-fixtures.v1.json text eol=lf
+/packages/contracts/generated/desktop/native-bridge-contract.ts text eol=lf
+/packages/contracts/generated/desktop/native_bridge_contract.rs text eol=lf
+/packages/contracts/generated/desktop/native_bridge_handler.rs text eol=lf

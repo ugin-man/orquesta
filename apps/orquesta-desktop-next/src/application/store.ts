@@ -266,6 +266,7 @@ function withRegisteredProjectTitle(
 }
 
 function preferredWorkAgentId(snapshot: WorkspaceSnapshot, projects: ProjectSummary[]): string | null {
+  if (snapshot.agents.some(agent => agent.id === 'p3-assistant')) return 'p3-assistant';
   const hint = projects.find((project) => project.id === snapshot.project.id)?.lastWorkAgentId ?? null;
   if (hint && snapshot.agents.some((agent) => agent.id === hint)) return hint;
   const orchestratorAgentId = selectCurrentUserOrchestratorId(snapshot);
@@ -480,6 +481,7 @@ export class ApplicationStore {
   setRoute(route: WorkspaceRoute): void {
     if (route !== 'work' && selectProjectLifecycle(this.#state) !== 'ready') return;
     this.#set({ route });
+    if (route === 'map') void this.#refreshSnapshot(this.#readGuard()).catch(() => undefined);
     if (route === 'history' && this.#state.runtimeAuthority) void this.loadHistoryIndex();
   }
 
@@ -829,6 +831,12 @@ export class ApplicationStore {
           const refreshed = await this.#refreshSnapshot(guard);
           if (!this.#guardCurrent(guard)) return 'stale' as const;
           if (!refreshed) throw new Error('The prepared project snapshot could not be committed.');
+        }
+        // Opening a project starts at its conversation partner, even if the
+        // pre-bootstrap snapshot or an old resume hint selected the coordinator.
+        // Later explicit agent/history navigation and ordinary refreshes keep their selection.
+        if (this.#state.snapshot?.agents.some(agent => agent.id === 'p3-assistant')) {
+          this.#applySnapshotAgentSelection(this.#state.snapshot, 'p3-assistant');
         }
         this.#set({
           phase: 'workspace',
@@ -2589,6 +2597,38 @@ export class ApplicationStore {
     void this.loadHistoryIndex(null, true, this.#state.route !== 'history');
   }
 
+  async assistantContext(input: AssistantContextAction): Promise<AssistantContextView> {
+    const guard = input.action === 'read' ? this.#readGuard() : this.#guard();
+    if (!guard || !this.#client.assistantContext) throw new Error('アシスタントを開ける状態ではありません。');
+    const result = await this.#client.assistantContext(guard.authority, input);
+    if (!this.#guardCurrent(guard)) throw new Error('対象プロジェクトが切り替わりました。');
+    if (input.action === 'initialize') {
+      await this.#refreshSnapshot(guard);
+      if (!this.#guardCurrent(guard)) throw new Error('対象プロジェクトが切り替わりました。');
+      this.selectAgent('p3-assistant');
+    }
+    return result;
+  }
+
+  async assistantRequests(update?: AssistantRequestUpdate): Promise<AssistantRequestItem[]> {
+    const guard = update ? this.#guard() : this.#readGuard();
+    if (!guard || !this.#client.assistantRequests) throw new Error('依頼を開ける状態ではありません。');
+    const result = await this.#client.assistantRequests(guard.authority, update);
+    if (!this.#guardCurrent(guard)) throw new Error('対象プロジェクトが切り替わりました。');
+    return result;
+  }
+
+  async startAssignmentPlanning(item: AssistantRequestItem): Promise<AssistantRequestItem[]> {
+    const guard = this.#guard();
+    if (!guard || !this.#client.startAssignmentPlanning) throw new Error('担当案を作成できる状態ではありません。');
+    const result = await this.#client.startAssignmentPlanning(guard.authority, {
+      requestId: item.id, expectedRevision: item.revision,
+      retryOf: item.planning?.state === 'failed' ? item.planning.intentId : null,
+      requestedModel: this.#state.composerModelId, effort: this.#state.composerReasoningEffort });
+    if (!this.#guardCurrent(guard)) throw new Error('対象プロジェクトが切り替わりました。');
+    return result;
+  }
+
   async #loadComposerRuntimeOptions(renderer: RendererAuthority, rendererEpoch: number): Promise<void> {
     if (!this.#rendererGuardCurrent(renderer, rendererEpoch)) return;
     this.#set({ runtimeModelsLoading: true });
@@ -3305,7 +3345,8 @@ export class ApplicationStore {
       intent.phase = 'consumed';
       return true;
     }
-    const agentId = selectCurrentUserOrchestratorId(snapshot);
+    const agentId = snapshot.agents.some(agent => agent.id === 'p3-assistant')
+      ? 'p3-assistant' : selectCurrentUserOrchestratorId(snapshot);
     if (!agentId) return false;
     if (this.#state.selectedAgentId !== agentId) {
       this.#selectAgentLocally(agentId);
@@ -3388,3 +3429,4 @@ export class ApplicationStore {
     });
   }
 }
+import type { AssistantContextAction, AssistantContextView, AssistantRequestItem, AssistantRequestUpdate } from '../domain/models';

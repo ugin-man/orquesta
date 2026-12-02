@@ -28,19 +28,19 @@ function createRuntimeFixture(t, overrides = {}) {
 
   writeJson(path.join(sdkPackageRoot, "package.json"), {
     name: "@openai/codex-sdk",
-    version: overrides.sdkVersion || "0.144.5",
-    dependencies: { "@openai/codex": "0.144.5" }
+    version: overrides.sdkVersion || "0.153.3",
+    dependencies: { "@openai/codex": "0.153.3" }
   });
   writeJson(path.join(codexPackageRoot, "package.json"), {
     name: "@openai/codex",
-    version: overrides.codexVersion || "0.144.5",
+    version: overrides.codexVersion || "0.153.3",
     optionalDependencies: {
-      "@openai/codex-win32-x64": "npm:@openai/codex@0.144.5-win32-x64"
+      "@openai/codex-win32-x64": "npm:@openai/codex@0.153.3-win32-x64"
     }
   });
   writeJson(path.join(runtimePackageRoot, "package.json"), {
     name: "@openai/codex",
-    version: overrides.runtimeVersion || "0.144.5-win32-x64",
+    version: overrides.runtimeVersion || "0.153.3-win32-x64",
     os: overrides.runtimeOs || ["win32"],
     cpu: overrides.runtimeCpu || ["x64"]
   });
@@ -66,11 +66,11 @@ test("resolves the pinned Windows runtime to an absolute regular executable", (t
 
   assert.deepEqual(result, {
     sdk_package: "@openai/codex-sdk",
-    sdk_version: "0.144.5",
+    sdk_version: "0.153.3",
     codex_package: "@openai/codex",
-    codex_version: "0.144.5",
+    codex_version: "0.153.3",
     runtime_package: "@openai/codex-win32-x64",
-    runtime_package_version: "0.144.5-win32-x64",
+    runtime_package_version: "0.153.3-win32-x64",
     target_triple: "x86_64-pc-windows-msvc",
     executable_path: fs.realpathSync(fixture.executablePath)
   });
@@ -99,7 +99,7 @@ test("rejects an unpinned SDK or Codex version", (t) => {
       platform: "win32",
       arch: "x64"
     }),
-    /SDK.*0\.144\.5/i
+    /SDK.*0\.153\.3/i
   );
 
   const badCodex = createRuntimeFixture(t, { codexVersion: "0.144.6" });
@@ -109,7 +109,7 @@ test("rejects an unpinned SDK or Codex version", (t) => {
       platform: "win32",
       arch: "x64"
     }),
-    /Codex.*0\.144\.5/i
+    /Codex.*0\.153\.3/i
   );
 });
 
@@ -152,7 +152,7 @@ test("rejects package resolution that escapes the SDK installation boundary", (t
   const outsideRoot = path.join(fixture.root, "outside-runtime");
   writeJson(path.join(outsideRoot, "package.json"), {
     name: "@openai/codex",
-    version: "0.144.5-win32-x64",
+    version: "0.153.3-win32-x64",
     os: ["win32"],
     cpu: ["x64"]
   });

@@ -731,6 +731,7 @@ const LauncherWithProjectsClient = ((
   let activeProject = previewProjects[0];
   let runtimeStatus: RuntimeStatus | null = null;
   const bootstrapFixture = client.bootstrap.bind(client);
+  const readSnapshotFixture = client.readSnapshot.bind(client);
   const readConversation = vi.mocked(client.readConversation).getMockImplementation()!;
   vi.spyOn(client, 'bootstrap').mockImplementation(async (signal) => {
     const bootstrap = await bootstrapFixture(signal);
@@ -775,8 +776,8 @@ const LauncherWithProjectsClient = ((
     };
     return structuredClone(runtimeStatus);
   });
-  vi.spyOn(client, 'readSnapshot').mockImplementation(async () => ({
-    ...structuredClone(previewSnapshot),
+  vi.spyOn(client, 'readSnapshot').mockImplementation(async (authority) => ({
+    ...(options.assistantFirst ? await readSnapshotFixture(authority) : structuredClone(previewSnapshot)),
     project: { ...structuredClone(previewSnapshot.project), ...structuredClone(activeProject) },
   }));
   vi.spyOn(client, 'createStarterProject').mockImplementation(async (_renderer, input) => ({
@@ -1443,6 +1444,40 @@ describe('ApplicationStore authority boundaries', () => {
     expect(createInputs).toHaveLength(2);
     expect(createInputs[1].operationRef).not.toBe(createInputs[0].operationRef);
     expect(store.getState()).toMatchObject({ phase: 'launcher', draft: 'キャンセルしても残す' });
+    await store.dispose();
+  });
+
+  test('automatically prepares the assistant on entry, then preserves explicit work-agent navigation', async () => {
+    const client = new PreviewDesktopClient({ assistantFirst: true });
+    const initialize = vi.spyOn(client, 'assistantContext');
+    const store = new ApplicationStore(client);
+    await store.initialize();
+    expect(store.getState()).toMatchObject({ selectedAgentId: 'p3-assistant', projectBootstrap: { status: 'ready' } });
+    expect(initialize).toHaveBeenCalledWith(expect.anything(), { action: 'initialize' });
+    store.selectAgent('orchestrator');
+    await waitFor(() => expect(store.getState().selectedAgentId).toBe('orchestrator'));
+    expect((await client.readSnapshot(store.getState().runtimeAuthority!)).agents.filter(agent => agent.id === 'p3-assistant')).toHaveLength(1);
+    await store.dispose();
+    const reopened = new ApplicationStore(new PreviewDesktopClient({ assistantFirst: true }));
+    await reopened.initialize();
+    expect(reopened.getState().selectedAgentId).toBe('p3-assistant');
+    await reopened.dispose();
+  });
+
+  test.each(['new', 'recent'] as const)('routes the first launcher message to the assistant in a %s project', async (entry) => {
+    const client = LauncherWithProjectsClient(undefined, { assistantFirst: true });
+    const store = new ApplicationStore(client);
+    await store.initialize();
+    store.setDraft('まず相談しながら整理したい');
+    const entered = entry === 'new'
+      ? await store.createStarterProject('相談から始める', { sendDraft: true })
+      : await store.selectProject('research-ops', { sendDraft: true });
+    expect(entered).toBe(true);
+    expect(client.sendCalls).toBe(1);
+    expect(store.getState()).toMatchObject({ selectedAgentId: 'p3-assistant', draft: '' });
+    expect(store.getState().messages).toContainEqual(expect.objectContaining({
+      role: 'user', text: 'まず相談しながら整理したい', targetAgentId: 'p3-assistant',
+    }));
     await store.dispose();
   });
 

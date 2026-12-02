@@ -4,9 +4,9 @@ import { lstat, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const pinnedPackages = [
-  { directory: 'codex-sdk', name: '@openai/codex-sdk', version: '0.144.5' },
-  { directory: 'codex', name: '@openai/codex', version: '0.144.5' },
-  { directory: 'codex-win32-x64', name: '@openai/codex', version: '0.144.5-win32-x64' }
+  { directory: 'codex-sdk', name: '@openai/codex-sdk', version: '0.153.3' },
+  { directory: 'codex', name: '@openai/codex', version: '0.153.3' },
+  { directory: 'codex-win32-x64', name: '@openai/codex', version: '0.153.3-win32-x64' }
 ] as const;
 
 type RuntimeManifestFile = {

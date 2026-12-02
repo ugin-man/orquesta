@@ -7,10 +7,7 @@ const { normalizeRef } = require("./patterns");
 
 const PROJECT_STRUCTURE_TEMPLATE_VERSION = "project-structure-v1";
 const ARCHETYPES = Object.freeze(["software", "writing_world", "data_research", "asset_heavy"]);
-const GENERATED_DIRECTORY_NAMES = new Set([
-  ".git", ".orquesta", ".cache", ".next", ".turbo", "coverage", "dist", "dist-electron",
-  "node_modules", "out", "output", "release", "target",
-]);
+const { isGeneratedDirectoryName } = require("./project-file-inventory");
 const CODE_EXTENSIONS = new Set([".c", ".cjs", ".cpp", ".cs", ".go", ".h", ".java", ".js", ".jsx", ".mjs", ".php", ".py", ".rb", ".rs", ".swift", ".ts", ".tsx"]);
 const DATA_EXTENSIONS = new Set([".arrow", ".csv", ".db", ".feather", ".ipynb", ".parquet", ".r", ".rmd", ".sql", ".tsv"]);
 const ASSET_EXTENSIONS = new Set([".aac", ".avi", ".blend", ".flac", ".gif", ".glb", ".gltf", ".jpeg", ".jpg", ".m4a", ".mov", ".mp3", ".mp4", ".ogg", ".png", ".psd", ".svg", ".wav", ".webm", ".webp"]);
@@ -47,7 +44,7 @@ function inspectProjectStructureEvidence({ workspaceRoot, maxEntries = 384, maxD
       const reference = normalizeRef(relativeDirectory === "." ? child.name : `${relativeDirectory}/${child.name}`);
       if (child.isSymbolicLink()) continue;
       if (child.isDirectory()) {
-        if (GENERATED_DIRECTORY_NAMES.has(child.name.toLowerCase())) continue;
+        if (isGeneratedDirectoryName(child.name)) continue;
         entries.push({ source_ref: reference, kind: "directory" });
         if (depth === 0) topLevelDirectories.add(child.name);
         visit(path.join(directory, child.name), reference, depth + 1);
@@ -237,7 +234,7 @@ function createComponents({ archetypeResult, evidence, isNewProject }) {
   }
 
   const uncovered = (evidence.top_level_directories || [])
-    .filter((root) => !GENERATED_DIRECTORY_NAMES.has(root.toLowerCase()))
+    .filter((root) => !isGeneratedDirectoryName(root))
     .filter((root) => !usedRoots.has(normalizeRef(root)));
   if (uncovered.length) add({ componentId: "existing-project-content", kind: "project_content", roots: uncovered });
   return components;

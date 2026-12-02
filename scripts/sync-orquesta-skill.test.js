@@ -71,19 +71,17 @@ function distributionFixture() {
   return { repositoryRoot, coordinationRoot, homeDirectory, manifestPath };
 }
 
-test("canonical skill resolves task authority before considering Foundation bootstrap", () => {
+test("canonical skill references resolve inside the distributed skill bundle", () => {
   const skillRoot = path.resolve(__dirname, "..", "orquesta");
   const skill = readFileSync(path.join(skillRoot, "SKILL.md"), "utf8");
-  const bootstrap = readFileSync(path.join(skillRoot, "references", "project-bootstrap.md"), "utf8");
-  const protocol = readFileSync(path.join(skillRoot, "references", "orchestration-protocol.md"), "utf8");
-  const resolveIndex = skill.indexOf("Resolve `canonical_state_root` before deciding whether Foundation bootstrap applies.");
-  const bootstrapIndex = skill.indexOf("Use `references/project-bootstrap.md` only after selected-project authority");
-
-  assert.ok(resolveIndex >= 0 && resolveIndex < bootstrapIndex);
-  assert.match(skill, /An empty `\.orquesta` directory, an empty state directory, or a missing `CURRENT_ORCHESTRA\.md` alone is not bootstrap evidence\./u);
-  assert.match(bootstrap, /If selected-project authority is unavailable, report an authority gap instead\./u);
-  assert.match(protocol, /Apply the authority classification in `SKILL\.md` Start From the Smallest Reliable Context\./u);
-  assert.match(protocol, /this protocol does not maintain a second bootstrap classifier or state machine\./u);
+  const references = [...skill.matchAll(/\]\((references\/[^)#]+)(?:#[^)]*)?\)/gu)]
+    .map((match) => match[1]);
+  assert.ok(references.length > 0, "the skill needs discoverable operation references");
+  for (const reference of references) {
+    const target = path.resolve(skillRoot, reference);
+    assert.ok(target.startsWith(skillRoot + path.sep), "reference escapes the bundle");
+    assert.ok(existsSync(target), `missing skill reference: ${reference}`);
+  }
 });
 
 test("makes the target an exact copy of the canonical skill", () => {

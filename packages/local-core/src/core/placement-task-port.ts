@@ -36,7 +36,7 @@ const TASK_STATE_TRANSITIONS: Readonly<Record<string, readonly string[]>> = Obje
   in_progress: ['needs_orchestrator_review', 'blocked', 'failed', 'cancelled'],
   blocked: ['assigned', 'failed', 'cancelled', 'superseded'],
   failed: ['assigned', 'cancelled', 'superseded'],
-  needs_orchestrator_review: ['accepted', 'needs_revision'],
+  needs_orchestrator_review: ['accepted', 'needs_revision', 'failed', 'cancelled'],
   needs_revision: ['assigned', 'cancelled', 'superseded'],
   accepted: [],
   cancelled: [],

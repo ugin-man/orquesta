@@ -1,12 +1,27 @@
 {
   "protocol_version": "app-server-v2",
   "source": {
-    "cli_version": "0.144.5",
+    "cli_version": "0.153.3",
     "generated_file": "codex_app_server_protocol.v2.schemas.json",
     "canonicalization": "recursive-key-sort-json-v1",
-    "canonical_sha256": "f76d741a299026cf4a1c75847b41562078d54c6f0aab9faae8781831e73d97d4"
+    "canonical_sha256": "34e30a06f1be8f98dccfb6d47e08ef2237fb07a616f2140ccd86071227d6c403"
   },
   "client_requests": {
+    "thread/settings/update": {
+      "required": ["id", "method", "params"],
+      "params_required": ["threadId"],
+      "response_required": []
+    },
+    "skills/list": {
+      "required": ["id", "method", "params"],
+      "params_required": [],
+      "response_required": ["data"]
+    },
+    "config/read": {
+      "required": ["id", "method", "params"],
+      "params_required": [],
+      "response_required": ["config", "origins"]
+    },
     "initialize": {
       "required": ["id", "method", "params"],
       "params_required": ["clientInfo"],
@@ -31,6 +46,11 @@
       "required": ["id", "method", "params"],
       "params_required": ["threadId"],
       "response_required": ["approvalPolicy", "approvalsReviewer", "cwd", "model", "modelProvider", "sandbox", "thread"]
+    },
+    "thread/unsubscribe": {
+      "required": ["id", "method", "params"],
+      "params_required": ["threadId"],
+      "response_required": ["status"]
     },
     "thread/name/set": {
       "required": ["id", "method", "params"],

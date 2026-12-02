@@ -2074,3 +2074,73 @@ export function createBusinessDesktopReadResultV1(input: {
   continuity: "initial" | "unchanged" | "advanced" | "diverged" | "rewound";
   runtimeProjectId: string;
 }): Readonly<BusinessDesktopReadResultV1>;
+export interface RequestIntakeUpdate {
+  executionMode?: 'plan' | 'execute';
+  operationId: string;
+  requestId: string | null;
+  expectedRevision: number;
+  status: 'draft' | 'confirmed' | 'withdrawn';
+  title: string;
+  scope: string;
+  decisions: string;
+  openQuestions: string;
+  targetFlow: string;
+  authorizationQuote: string | null;
+}
+export interface RequestIntakeItem extends Omit<RequestIntakeUpdate, 'operationId' | 'requestId' | 'expectedRevision'> {
+  id: string;
+  revision: number;
+  sourceMessageId: string;
+  updatedAt: string;
+  executionState: 'not_dispatched';
+}
+export function validateRequestUpdate(input: unknown): RequestIntakeUpdate;
+export interface AssignmentProposal {
+  summary: string; acceptanceCriteria: string[]; openQuestions: string[];
+  specialists: Array<{ id: string; title: string; specialty: string; existingAgentId: string | null;
+    model: string | null; effort: string | null; contextRefs: string[]; requiredSkills: string[]; requiredTools: string[] }>;
+  steps: Array<{ id: string; title: string; description: string; specialistId: string; dependsOn: string[] }>;
+}
+export interface AssignmentPlanningIntent {
+  id: string; request: RequestIntakeItem; attempt: number; requestedModel: string | null; effort: string | null; createdAt: string;
+}
+export function validateAssignmentProposal(input: unknown): AssignmentProposal;
+export interface SpecialistExecutionIntent {
+  stepId?: string; specialistId?: string;
+  id: string; intentId: string; requestId: string; requestRevision: number; proposalHash: string; createdAt: string;
+  maxRevisions?: number;
+}
+export interface SpecialistResult {
+  summary: string; artifacts: Array<{ path: string; sha256: string; bytes: number }>; checks: string[]; outcome: 'completed' | 'blocked' | 'reported';
+  source?: { threadId: string; turnId: string; itemId: string };
+}
+export interface SpecialistRegistration {
+  agentId: string; taskId: string; threadId: string; registrationMessageId: string | null;
+  title: string; model: string; effort: string | null; skills: string[]; tools: string[];
+}
+export interface SpecialistExecutionFacts {
+  registered?: SpecialistRegistration; result?: SpecialistResult; review?: { accepted: boolean; summary: string; revisionInstructions?: string | null };
+  failure?: { phase: string; error: string }; cancelled?: { reason: string };
+}
+export interface SpecialistRevision {
+  number: number; feedback: string; createdAt: string;
+  facts: Pick<SpecialistExecutionFacts, 'result' | 'review'>;
+  factTimes: Partial<Record<'result' | 'review', string>>;
+}
+export interface SpecialistExecutionData {
+  intents: SpecialistExecutionIntent[]; facts: Record<string, SpecialistExecutionFacts>;
+  factTimes: Record<string, Partial<Record<keyof SpecialistExecutionFacts, string>>>;
+  revisions: Record<string, Record<number, SpecialistRevision>>;
+}
+export function createRequestIntake(input: { stateRoot: string; projectId: string }): {
+  snapshot(): { requests: RequestIntakeItem[]; planning: { intents: AssignmentPlanningIntent[]; proposals: Record<string, AssignmentProposal> }; executions: SpecialistExecutionData };
+  list(): RequestIntakeItem[];
+  update(input: unknown, source: { kind: 'user' | 'agent'; messageId: string; text: string }): RequestIntakeItem;
+  planning(): { intents: AssignmentPlanningIntent[]; proposals: Record<string, AssignmentProposal> };
+  requestPlanning(input: { requestId: string; expectedRevision: number; requestedModel?: string | null; effort?: string | null; attempt?: number }): AssignmentPlanningIntent;
+  saveProposal(intentId: string, proposal: unknown): AssignmentProposal;
+  executions(): SpecialistExecutionData;
+  admitExecution(intentId: string, stepId?: string): SpecialistExecutionIntent;
+  admitRevision(executionId: string, afterAttempt: number): SpecialistRevision;
+  recordExecutionFact<K extends keyof SpecialistExecutionFacts>(executionId: string, kind: K, value: NonNullable<SpecialistExecutionFacts[K]>, attempt?: number): NonNullable<SpecialistExecutionFacts[K]>;
+};

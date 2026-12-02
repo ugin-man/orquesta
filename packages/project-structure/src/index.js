@@ -1,6 +1,12 @@
 "use strict";
 
 const { auditProjectStructure } = require("./audit");
+const { scanProjectFileInventory } = require("./project-file-inventory");
+const {
+  ProjectActivityConflictError,
+  appendProjectActivity,
+  readProjectActivities,
+} = require("./activity-ledger");
 const {
   classifyReference,
   createLifecycleProjection,
@@ -38,6 +44,8 @@ const {
 } = require("./migration");
 
 module.exports = {
+  ProjectActivityConflictError,
+  appendProjectActivity,
   auditProjectStructure,
   auditCanonicalClaimsForPlacement,
   classifyReference,
@@ -62,10 +70,12 @@ module.exports = {
   normalizeSetupAnswers,
   PROJECT_STRUCTURE_TEMPLATE_VERSION,
   relativeToRoot,
+  readProjectActivities,
   renderLifecycleContextReport,
   renderMigrationPlanReview,
   renderShadowAuditReport,
   resolvePlacement,
+  scanProjectFileInventory,
   scanProjectStructure,
   workspaceFingerprint,
 };

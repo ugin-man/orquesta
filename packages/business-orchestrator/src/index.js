@@ -1,6 +1,8 @@
 "use strict";
 
 module.exports = {
+  ...require("./assignment-planning"),
+  ...require("./request-intake"),
   ...require("./contract"),
   ...require("./acceptance"),
   ...require("./command-boundary"),

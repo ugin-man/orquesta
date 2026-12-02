@@ -1,4 +1,5 @@
 import type {
+  AssistantContextAction, AssistantContextView, AssistantRequestItem, AssistantRequestUpdate, AssignmentPlanningStart,
   ComposerAttachment,
   ComposerAccessMode,
   ComposerRuntimeOptions,
@@ -103,6 +104,9 @@ export interface DesktopClient {
   readSnapshot(authority: RuntimeAuthority): Promise<WorkspaceSnapshot>;
   readComposerRuntimeOptions(renderer: RendererAuthority): Promise<ComposerRuntimeOptions>;
   bootstrapProject(authority: RuntimeAuthority): Promise<ProjectBootstrapResult>;
+  assistantContext?(authority: RuntimeAuthority, input: AssistantContextAction): Promise<AssistantContextView>;
+  assistantRequests?(authority: RuntimeAuthority, update?: AssistantRequestUpdate): Promise<AssistantRequestItem[]>;
+  startAssignmentPlanning?(authority: RuntimeAuthority, input: AssignmentPlanningStart): Promise<AssistantRequestItem[]>;
   readBusinessWorkOrders(
     authority: RuntimeAuthority,
     input: { afterCursor: BusinessSourceCursor | null; afterKey: string | null },

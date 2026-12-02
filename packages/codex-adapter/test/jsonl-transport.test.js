@@ -9,6 +9,15 @@ function nextTurn() {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+test('returns the original rejection when a request observer rejects a frame', async () => {
+  const child = new FakeAppServerProcess();
+  const transport = createJsonlTransport({ process: child, onFrame() { throw new Error('request observer refused'); } });
+  await assert.rejects(transport.request('config/read', {}), /request observer refused/);
+  // The test runner also verifies there is no second, unhandled rejection.
+  await nextTurn();
+  child.exit(0);
+});
+
 function createShutdownProcess({ exitOnEnd = true, exitOnKill = true } = {}) {
   const process = new FakeAppServerProcess();
   process.endObserved = false;

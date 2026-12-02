@@ -1,11 +1,15 @@
 import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { mkdtemp, rmdir } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import * as canonicalAdapterModule from '@orquesta/codex-adapter';
 import type { ConversationActivityBackfillRecord, ConversationMessage, ConversationPage, RuntimeInfoUi } from '../contracts/bridge';
 import type { AgentSessionGeneration, ProjectCodexThread } from './session-binding-resolver';
 import type { LucaAnswerPayload } from '../contracts/luca';
+import type { SkillCueRequest } from './luca-skill-catalog';
 import type { InspectionKind } from '../contracts/orquesta-ui';
-import { LUCA_TARGET_AGENT_ID } from '../shared/luca-runtime-profile';
+import { LUCA_MODEL, LUCA_TARGET_AGENT_ID } from '../shared/luca-runtime-profile';
+import { P3_ASSISTANT_ID, P3_COORDINATOR_ID, isP3Specialist } from '../contracts/p3-assistant';
 import {
   MessageLedger,
   type MessageDeliveryRecord,
@@ -32,12 +36,15 @@ import {
   type DispatchPrivateAttachment,
   type PreparedAttachmentDispatch
 } from './attachment-capability-broker';
+import type { AttachmentToolScope, AttachmentToolRequest, AttachmentToolHandlerResult } from './attachment-capability-broker';
 
 type UnknownRecord = Record<string, unknown>;
 
 export interface CanonicalCodexAdapter {
   createThread(input: UnknownRecord): Promise<UnknownRecord>;
   resumeThread(input: UnknownRecord): Promise<UnknownRecord>;
+  unsubscribeThread?(input: UnknownRecord): Promise<UnknownRecord>;
+  updateThreadSettings?(input: UnknownRecord): Promise<UnknownRecord>;
   setThreadName(input: UnknownRecord): Promise<UnknownRecord>;
   listThreads?(input: UnknownRecord): Promise<UnknownRecord>;
   startTurn(input: UnknownRecord): Promise<UnknownRecord>;
@@ -75,13 +82,37 @@ export interface DesktopRuntimeSendInput {
   attachments: DispatchPrivateAttachment[];
   attachmentToolState?: 'supported' | 'unsupported';
   selectedContextIds?: string[];
+  /** Resolve explicit skill mentions on human turns against this project's enabled catalog. */
+  humanSkillMentions?: boolean;
   recommendedModel: string | null;
   requestedModel: string | null;
   effort?: string | null;
-  sandbox?: 'workspace-write' | 'danger-full-access' | null;
+  sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access' | null;
   approvalPolicy?: 'on-request' | 'never' | null;
+  /** Host-owned role policy, never selected by model arguments or the renderer. */
+  nativeAgentPolicy?: 'disabled';
   serviceTier?: 'fast' | null;
   onThreadReady?: (threadId: string) => Promise<void> | void;
+  /** In-process Core capability. Never accepted as part of a wire request. */
+  prepareConversation?: (fingerprint: string) => Promise<PreparedConversation>;
+}
+
+export interface PreparedConversation {
+  /** Host-only capability for an admitted specialist assignment, never wire data. */
+  access?: 'project-work' | 'human-selected';
+  messageSource?: 'human';
+  outputSchema?: UnknownRecord;
+  skillInputs?: Array<{ name: string; path: string }>;
+  revision: string;
+  instructions: string;
+  tools: UnknownRecord[];
+  /** Other roles of this conversation can activate these tools on later turns. */
+  additionalThreadTools?: UnknownRecord[];
+  bindTools(scope: AttachmentToolScope): {
+    handle(request: AttachmentToolRequest): Promise<AttachmentToolHandlerResult>;
+    expire(reason: string): Promise<void>;
+  };
+  applied(threadId: string, turnId: string): Promise<void>;
 }
 
 export interface DesktopInspectionStartInput {
@@ -90,6 +121,37 @@ export interface DesktopInspectionStartInput {
   rootPath: string;
   kind: InspectionKind;
   prompt: string;
+}
+
+function selectedSendAccess(input: Pick<DesktopRuntimeSendInput, 'sandbox' | 'approvalPolicy' | 'nativeAgentPolicy'>) {
+  if (input.nativeAgentPolicy !== undefined && input.nativeAgentPolicy !== 'disabled') {
+    throw new Error('invalid_native_agent_policy');
+  }
+  switch (input.sandbox) {
+    case 'read-only':
+      // This is a host-selected, non-escalating conversation boundary. It does
+      // not disable native agent tools or determine the caller's role.
+      if (input.approvalPolicy != null && input.approvalPolicy !== 'never') {
+        throw new Error('read_only_approval_policy_required: read-only conversations require never approval');
+      }
+      return { sandbox: input.sandbox, approvalPolicy: 'never' as const };
+    case 'workspace-write':
+    case 'danger-full-access':
+    case null:
+    case undefined:
+      return { sandbox: input.sandbox ?? null, approvalPolicy: input.approvalPolicy ?? null };
+    default:
+      throw new Error('invalid_runtime_sandbox: unsupported conversation access mode');
+  }
+}
+
+function turnSandboxPolicy(sandbox: DesktopRuntimeSendInput['sandbox'], rootPath: string): UnknownRecord {
+  switch (sandbox) {
+    case 'read-only': return { type: 'readOnly', networkAccess: false };
+    case 'workspace-write': return { type: 'workspaceWrite', writableRoots: [path.resolve(rootPath)], networkAccess: false };
+    case 'danger-full-access': return { type: 'dangerFullAccess' };
+    default: throw new Error('invalid_runtime_sandbox: an explicit access mode is required');
+  }
 }
 
 function record(value: unknown): UnknownRecord | null {
@@ -440,9 +502,11 @@ export interface DispatchFingerprintInput {
   sandbox?: DesktopRuntimeSendInput['sandbox'];
   approvalPolicy?: DesktopRuntimeSendInput['approvalPolicy'];
   serviceTier?: DesktopRuntimeSendInput['serviceTier'];
+  nativeAgentPolicy?: DesktopRuntimeSendInput['nativeAgentPolicy'];
 }
 
 export function dispatchActionFingerprint(input: DispatchFingerprintInput): string {
+  const access = selectedSendAccess(input);
   const material = {
     schemaVersion: 1,
     runtimeProjectId: input.runtimeProjectId,
@@ -454,9 +518,10 @@ export function dispatchActionFingerprint(input: DispatchFingerprintInput): stri
       effort: input.effort,
       recommendedModel: input.recommendedModel,
       requestedModel: input.requestedModel,
-      sandbox: input.sandbox ?? null,
-      approvalPolicy: input.approvalPolicy ?? null,
-      serviceTier: input.serviceTier ?? null
+      sandbox: access.sandbox,
+      approvalPolicy: access.approvalPolicy,
+      serviceTier: input.serviceTier ?? null,
+      ...(input.nativeAgentPolicy ? { nativeAgentPolicy: input.nativeAgentPolicy } : {})
     }
   };
   return createHash('sha256').update(canonicalJson(material), 'utf8').digest('hex');
@@ -475,7 +540,8 @@ export async function dispatchActionFingerprintForSend(input: DesktopRuntimeSend
     requestedModel: input.requestedModel,
     sandbox: input.sandbox ?? null,
     approvalPolicy: input.approvalPolicy ?? null,
-    serviceTier: input.serviceTier ?? null
+    serviceTier: input.serviceTier ?? null,
+    ...(input.nativeAgentPolicy ? { nativeAgentPolicy: input.nativeAgentPolicy } : {})
   });
 }
 
@@ -581,7 +647,7 @@ export function projectConversation(
   thread: UnknownRecord,
   fallback: Date,
   defaultTargetAgentId = 'orchestrator',
-  options: { includeFoundationReceipts?: boolean } = {}
+  options: { includeFoundationReceipts?: boolean; finalResponsesOnly?: boolean } = {}
 ): ConversationMessage[] {
   const turns = Array.isArray(thread.turns) ? thread.turns.flatMap((turn) => record(turn) ?? []) : [];
   const messages: ConversationMessage[] = [];
@@ -606,6 +672,7 @@ export function projectConversation(
         // dispatch. Provider user items contain routing and attachment guidance,
         // so they are never a visible conversation authority.
       } else if (item.type === 'agentMessage') {
+        if (options.finalResponsesOnly && item.phase === 'commentary') continue;
         const text = nonEmptyString(item.text);
         if (!text) continue;
         // Foundation receipts are a machine-to-machine bootstrap handshake, not
@@ -1046,6 +1113,10 @@ export class DesktopCodexService {
     attachmentToolState: 'supported' | 'unsupported';
   }> {
     if (this.shutdownRequested) throw new Error('Codex runtime is shutting down');
+    input = { ...input, ...selectedSendAccess(input) };
+    if (([P3_ASSISTANT_ID, P3_COORDINATOR_ID].includes(input.targetAgentId) || isP3Specialist(input.targetAgentId)) && typeof input.prepareConversation !== 'function') {
+      throw new Error('assistant_host_context_required');
+    }
     const messageId = input.messageId ?? input.correlationId;
     const selectedContextIds = input.selectedContextIds ?? [];
     const computedFingerprint = await dispatchActionFingerprintForSend({
@@ -1216,7 +1287,7 @@ export class DesktopCodexService {
       await this.recordDelivery(delivery, 'dispatch_accepted');
       return result;
     } catch (error) {
-      if (error instanceof AttachmentPreDispatchError) {
+      if (error instanceof AttachmentPreDispatchError || error instanceof DispatchTerminalError) {
         await this.recordDelivery(delivery, 'failed', error.code);
         this.deliveryByCorrelation.delete(input.correlationId);
         throw error;
@@ -1303,6 +1374,19 @@ export class DesktopCodexService {
     modelEvidence: RuntimeModelEvidence;
     attachmentToolState: 'supported' | 'unsupported';
   }> {
+    // First validate the original Native outbox intent. Host permissions are
+    // applied after fingerprint reconciliation. Delegated turns use their role
+    // profile; direct human turns honor the selected composer access policy.
+    let conversation: PreparedConversation | null = null;
+    if (input.prepareConversation) {
+      try { conversation = await input.prepareConversation(input.actionFingerprint!); }
+      catch (error) { throw new DispatchTerminalError('assistant_context_not_ready', error instanceof Error ? error.message : String(error), input.messageId!, input.actionFingerprint!); }
+    }
+    if (conversation) input = { ...input,
+      ...(conversation.access === 'human-selected' ? {} : { sandbox: conversation.access === 'project-work' ? 'workspace-write' as const : 'read-only' as const,
+        approvalPolicy: conversation.access === 'project-work' ? 'on-request' as const : 'never' as const }),
+      ...(conversation.access === 'project-work' ? { nativeAgentPolicy: 'disabled' as const } : {})
+    };
     const adapter = await this.adapter();
     let preparedAttachments: Awaited<ReturnType<AttachmentCapabilityBroker['prepareDispatch']>>;
     try {
@@ -1313,10 +1397,22 @@ export class DesktopCodexService {
     const attachmentGuide = providerAttachmentGuide(preparedAttachments);
     const projectBoundary = selectedProjectThreadBoundary(input.rootPath);
     const params: UnknownRecord = { ...projectBoundary };
+    if (conversation?.access === 'project-work' && !isP3Specialist(input.targetAgentId)) throw new Error('specialist_work_capability_required');
+    const skills = new Map((conversation?.skillInputs ?? []).map(skill => [skill.name, skill]));
+    if (input.humanSkillMentions) {
+      const mentioned = await this.mentionedSkill(input.rootPath, input.text);
+      if (mentioned) skills.set(mentioned.name, mentioned);
+    }
+    if (input.nativeAgentPolicy === 'disabled') {
+      params.config = { ...record(params.config), agents: { enabled: false } };
+    }
     const modelIdentity = runtimeModelIdentity(input.requestedModel);
-    if (!input.threadId) params.dynamicTools = [attachmentToolDefinition()];
+    if (!input.threadId) params.dynamicTools = [
+      attachmentToolDefinition(), ...(conversation?.tools ?? []), ...(conversation?.additionalThreadTools ?? [])
+    ];
     if (input.requestedModel) params.model = input.requestedModel;
     if (modelIdentity) params.developerInstructions = modelIdentity.developerInstructions;
+    if (conversation) params.developerInstructions = [modelIdentity?.developerInstructions, conversation.instructions].filter(Boolean).join('\n\n');
     if (input.sandbox) params.sandbox = input.sandbox;
     if (input.approvalPolicy) params.approvalPolicy = input.approvalPolicy;
     if ('serviceTier' in input) params.serviceTier = input.serviceTier ?? null;
@@ -1333,7 +1429,11 @@ export class DesktopCodexService {
       input.requestedModel,
       input.sandbox ?? null,
       input.approvalPolicy ?? null,
-      input.serviceTier ?? null
+      input.serviceTier ?? null,
+      input.nativeAgentPolicy ?? null,
+      conversation?.revision ?? null,
+      conversation?.instructions ?? null,
+      conversation ? params.config : null
     ]);
     const providerRuntime = requireSuccessfulResult(await adapter.runtimeInfo({
       correlationId: `${input.correlationId}:provider`,
@@ -1344,7 +1444,7 @@ export class DesktopCodexService {
     const canReuseLoadedThread = Boolean(input.threadId)
       && this.loadedThreadSignatures.get(input.threadId!)?.signature === loadSignature
       && this.loadedThreadSignatures.get(input.threadId!)?.providerConnectionId === providerConnectionId;
-    const threadResult = canReuseLoadedThread
+    let threadResult = canReuseLoadedThread
       ? null
       : requireSuccessfulResult(
           await (input.threadId
@@ -1365,6 +1465,17 @@ export class DesktopCodexService {
         );
     const threadId = canReuseLoadedThread ? input.threadId! : nonEmptyString(threadResult?.thread_id);
     if (!threadId) throw new Error('Codex App Server did not return a thread id');
+    // Resume can return a previously loaded thread's old model/access. Update
+    // its supported settings explicitly, then read them back before any turn.
+    if (input.threadId && threadResult && adapter.updateThreadSettings) {
+      requireSelectedProjectRuntimeProfile(threadResult, input.rootPath);
+      requireSuccessfulResult(await adapter.updateThreadSettings({ correlationId: `${input.correlationId}:settings`, threadId,
+        params: { ...(input.requestedModel ? { model: input.requestedModel } : {}), ...(input.effort ? { effort: input.effort } : {}),
+          ...(input.sandbox ? { sandboxPolicy: turnSandboxPolicy(input.sandbox, input.rootPath) } : {}),
+          ...(input.approvalPolicy ? { approvalPolicy: input.approvalPolicy } : {}) } }), 'updateThreadSettings');
+      threadResult = requireSuccessfulResult(await adapter.resumeThread({ correlationId: `${input.correlationId}:settings-readback`, threadId,
+        recommendedModel: input.recommendedModel, requestedModel: input.requestedModel, params: { ...params, excludeTurns: true } }), 'resumeThread');
+    }
     if (threadResult) requireSelectedProjectRuntimeProfile(threadResult, input.rootPath, {
       sandbox: input.sandbox,
       approvalPolicy: input.approvalPolicy,
@@ -1400,12 +1511,24 @@ export class DesktopCodexService {
     await input.onTurnStarting?.(threadId);
     const turnStartedAt = this.options.now().getTime();
     let turnResult: UnknownRecord;
-    const dynamicToolHandlerFactory = preparedAttachments.textAttachments.length > 0
+    const dynamicToolHandlerFactory = preparedAttachments.textAttachments.length > 0 || conversation
       ? Object.assign(
-          (scope: Parameters<AttachmentCapabilityBroker['bindTurn']>[1]) => (
-            this.attachmentBroker.bindTurn(preparedAttachments, scope)
-          ),
-          { preflight: () => this.attachmentBroker.preflightTurnBinding(preparedAttachments) }
+          (scope: AttachmentToolScope) => {
+            const attachmentHandler = preparedAttachments.textAttachments.length > 0
+              ? this.attachmentBroker.bindTurn(preparedAttachments, scope) : null;
+            const conversationHandler = conversation?.bindTools(scope);
+            return {
+              handle: (request: AttachmentToolRequest) => {
+                if (conversationHandler && conversation?.tools.some(tool => tool.name === request.tool)) return conversationHandler.handle(request);
+                if (attachmentHandler) return attachmentHandler.handle(request);
+                return Promise.resolve({ response: { success: false, contentItems: [{ type: 'inputText' as const, text: 'tool_not_allowed' }] }, onResponseWriteFailure() {} });
+              },
+              async expire(reason: string) {
+                await Promise.all([attachmentHandler?.expire(reason), conversationHandler?.expire(reason)]);
+              },
+            };
+          },
+          { preflight: () => { if (preparedAttachments.textAttachments.length > 0) this.attachmentBroker.preflightTurnBinding(preparedAttachments); } }
         )
       : null;
     try {
@@ -1413,7 +1536,9 @@ export class DesktopCodexService {
         correlationId: input.correlationId,
         threadId,
         input: [
-          { type: 'text', text: routeText(input.targetAgentId, input.text), text_elements: [] },
+          { type: 'text', text: routeText(input.targetAgentId, conversation?.messageSource === 'human'
+            ? `HOST MESSAGE SOURCE: human user, speaking directly to you.\n\n${input.text}` : input.text), text_elements: [] },
+          ...Array.from(skills.values(), skill => ({ type: 'skill', name: skill.name, path: skill.path })),
           ...(attachmentGuide ? [{ type: 'text', text: attachmentGuide, text_elements: [] }] : []),
           ...input.attachments
             .filter((attachment) => attachment.kind === 'image')
@@ -1421,17 +1546,22 @@ export class DesktopCodexService {
         ],
         params: {
           clientUserMessageId: input.messageId ?? input.correlationId,
+          ...(conversation?.outputSchema ? { outputSchema: conversation.outputSchema } : {}),
           ...(input.effort ? { effort: input.effort } : {}),
           ...(input.requestedModel ? { model: input.requestedModel } : {}),
+          ...(conversation ? { collaborationMode: { mode: 'default', settings: {
+            model: input.requestedModel ?? evidence.appliedModel ?? evidence.actualModel,
+            reasoning_effort: input.effort ?? null,
+            developer_instructions: [modelIdentity?.developerInstructions, conversation.instructions].filter(Boolean).join('\n\n'),
+          } } } : {}),
           ...(input.approvalPolicy ? { approvalPolicy: input.approvalPolicy } : {}),
           ...(input.sandbox ? {
-            sandboxPolicy: input.sandbox === 'danger-full-access'
-              ? { type: 'dangerFullAccess' }
-              : { type: 'workspaceWrite', writableRoots: [path.resolve(input.rootPath)], networkAccess: false },
+            sandboxPolicy: turnSandboxPolicy(input.sandbox, input.rootPath),
           } : {}),
           ...('serviceTier' in input ? { serviceTier: input.serviceTier ?? null } : {})
         },
-        dynamicToolHandlerFactory
+        dynamicToolHandlerFactory,
+        ...(conversation ? { dynamicToolNames: [attachmentToolDefinition().name, ...conversation.tools.map(tool => tool.name)] } : {})
       }));
       const rawEvidence = record(rawTurnResult?.evidence);
       const rawError = record(rawTurnResult?.error);
@@ -1462,6 +1592,10 @@ export class DesktopCodexService {
     }
     const turnId = nonEmptyString(turnResult.turn_id);
     if (!turnId) throw new Error('Codex App Server did not accept the turn');
+    if (conversation) {
+      try { await conversation.applied(threadId, turnId); }
+      catch (error) { throw new DispatchOutcomeUnknownError(error, { threadId, turnId }); }
+    }
     this.turnStartedAtByTurn.set(runtimeTurnKey(threadId, turnId), turnStartedAt);
     this.runtimeStarted = true;
     if (preparedAttachments.textAttachments.length === 0) {
@@ -1558,11 +1692,15 @@ export class DesktopCodexService {
   async steerTurn(input: DesktopRuntimeSteerInput): Promise<{ threadId: string; turnId: string }> {
     if (this.shutdownRequested) throw new Error('Codex runtime is shutting down');
     const adapter = await this.adapter();
+    const skill = await this.mentionedSkill(input.rootPath, input.text);
     const result = requireSuccessfulResult(await adapter.steerTurn({
       correlationId: input.correlationId,
       threadId: input.threadId,
       turnId: input.turnId,
-      input: [{ type: 'text', text: routeText(input.targetAgentId, input.text), text_elements: [] }]
+      input: [{ type: 'text', text: routeText(input.targetAgentId,
+        input.targetAgentId === P3_COORDINATOR_ID || isP3Specialist(input.targetAgentId)
+          ? `HOST MESSAGE SOURCE: human user, directly adding to the current turn. This is not a message from another agent.\n\n${input.text}` : input.text), text_elements: [] },
+        ...(skill ? [{ type: 'skill', name: skill.name, path: skill.path }] : [])]
     }), 'steerTurn');
     const threadId = nonEmptyString(result.thread_id);
     const turnId = nonEmptyString(result.turn_id);
@@ -1576,6 +1714,11 @@ export class DesktopCodexService {
     if (this.shutdownRequested) throw new Error('Codex runtime is shutting down');
     const adapter = await this.adapter();
     requireSuccessfulResult(await adapter.interruptTurn(input), 'interruptTurn');
+  }
+
+  async isThreadBusy(threadId: string): Promise<boolean> {
+    const status = await this.readInspectionThread({ correlationId: `busy:${randomUUID()}`, threadId }).catch(() => null);
+    return !status || status.status === 'in_progress' || status.status === 'unknown';
   }
 
   async readInspectionThread(input: { correlationId: string; threadId: string }): Promise<{
@@ -1624,6 +1767,7 @@ export class DesktopCodexService {
     limit: number;
     includeStructuredActivities?: boolean;
     includeFoundationReceipts?: boolean;
+    finalResponsesOnly?: boolean;
   }): Promise<ConversationPage> {
     if (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 200) {
       throw new Error('Conversation limit must be an integer from 1 to 200');
@@ -1649,7 +1793,7 @@ export class DesktopCodexService {
         pageThread,
         this.options.now(),
         input.targetAgentId,
-        { includeFoundationReceipts: input.includeFoundationReceipts }
+        { includeFoundationReceipts: input.includeFoundationReceipts, finalResponsesOnly: input.finalResponsesOnly }
       ).filter((message) => message.targetAgentId === input.targetAgentId);
       for (const message of messages) {
         if (message.role === 'agent') this.seenAgentMessages.add(`${input.threadId}:${message.id}`);
@@ -1676,7 +1820,7 @@ export class DesktopCodexService {
       thread,
       this.options.now(),
       input.targetAgentId,
-      { includeFoundationReceipts: input.includeFoundationReceipts }
+      { includeFoundationReceipts: input.includeFoundationReceipts, finalResponsesOnly: input.finalResponsesOnly }
     )
       .filter((message) => message.targetAgentId === input.targetAgentId);
     for (const message of messages) {
@@ -1777,6 +1921,99 @@ export class DesktopCodexService {
         structuredActivitiesComplete: page.structuredActivitiesComplete === true,
       } : {}),
     };
+  }
+
+  private async mentionedSkill(rootPath: string, text: string): Promise<{ name: string; path: string } | undefined> {
+    const mention = /^\s*\$([\p{L}_][\p{L}\p{N}\p{M}_.:-]*)(?=\s|$)/u.exec(text);
+    if (!mention) return undefined;
+    const catalog = await this.getRoleCapabilities(rootPath).catch(() => null);
+    return catalog?.skills.find(skill => skill.name === mention[1]);
+  }
+
+  async generateSkillCues(request: SkillCueRequest, callerSignal: AbortSignal): Promise<unknown> {
+    if (this.shutdownRequested) throw new Error('Codex runtime is shutting down');
+    const signal = AbortSignal.any([callerSignal, AbortSignal.timeout(180_000)]);
+    signal.throwIfAborted();
+    const adapter = await this.adapter();
+    const cwd = await mkdtemp(path.join(tmpdir(), 'orquesta-luca-catalog-'));
+    const correlationId = 'luca-skill-cues-' + randomUUID();
+    let threadId: string | null = null;
+    let turnId: string | null = null;
+    let completed = false;
+    type Reply = { status: string; text: string | null };
+    let finish: (result: Reply) => void;
+    const reply = new Promise<Reply>(resolve => { finish = resolve; });
+    const cancel = () => finish({ status: 'aborted', text: null });
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      signal.throwIfAborted();
+      const info = requireSuccessfulResult(await adapter.runtimeInfo({ correlationId, cwd, probe: true, includeMcpServerNames: true }), 'runtimeInfo');
+      if (!Array.isArray(info.mcp_server_names)) throw new Error('luca_catalog_tool_configuration_unavailable');
+      const models = Array.isArray(info.models) ? info.models.map(record).filter(candidate => typeof candidate?.id === 'string') : [];
+      const model = models.find(candidate => candidate.id === LUCA_MODEL) ?? models.find(candidate => candidate.isDefault) ?? models[0];
+      if (!model) throw new Error('luca_catalog_model_unavailable');
+      const supportsLow = Array.isArray(model.supportedReasoningEfforts) && model.supportedReasoningEfforts.some(entry => record(entry)?.effort === 'low');
+      // The bundled Codex TUI uses the same kind of detached thread to generate chat titles.
+      const disabledFeatures = ['apps', 'shell_tool', 'shell_snapshot', 'unified_exec', 'code_mode', 'code_mode_only',
+        'deferred_executor', 'hooks', 'memories', 'enable_fanout', 'goals', 'multi_agent', 'multi_agent_v2',
+        'plugins', 'view_image', 'image_generation', 'request_permissions_tool', 'standalone_web_search', 'tool_suggest'];
+      signal.throwIfAborted();
+      const created = requireSuccessfulResult(await adapter.createThread({ correlationId, params: {
+        cwd, model: model.id, ephemeral: true, approvalPolicy: 'never', sandbox: 'read-only',
+        environments: [], runtimeWorkspaceRoots: [], selectedCapabilityRoots: [], dynamicTools: [],
+        baseInstructions: request.instructions,
+        config: {
+          ...Object.fromEntries(disabledFeatures.map(feature => ['features.' + feature, false])),
+          'orchestrator.skills.enabled': false, 'skills.include_instructions': false,
+          'tools.experimental_request_user_input.enabled': false, 'tools.update_plan.enabled': false,
+          mcp_servers: Object.fromEntries(info.mcp_server_names.map(name => [String(name), { enabled: false }])),
+          web_search: 'disabled', project_doc_max_bytes: 0, notify: [],
+        },
+      } }), 'createThread');
+      threadId = nonEmptyString(created.thread_id);
+      if (!threadId || record(created.runtime_profile)?.sandbox !== 'read-only') throw new Error('luca_catalog_thread_unavailable');
+      signal.throwIfAborted();
+      const started = requireSuccessfulResult(await adapter.startTurn({
+        correlationId, threadId,
+        input: [{ type: 'text', text: JSON.stringify(request.skills), text_elements: [] }],
+        params: { outputSchema: request.outputSchema, ...(supportsLow && { effort: 'low' }) },
+        onFinalResponse: (result: Reply) => { completed = true; finish(result); },
+      }), 'startTurn');
+      turnId = nonEmptyString(started.turn_id);
+      if (!turnId) throw new Error('luca_catalog_turn_unavailable');
+      const result = await reply;
+      signal.throwIfAborted();
+      if (result.status !== 'completed' || !result.text) throw new Error('luca_catalog_response_unavailable');
+      return JSON.parse(result.text);
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      if (turnId && !completed && signal.aborted) {
+        await adapter.interruptTurn({ correlationId, threadId, turnId }).catch(() => undefined);
+      }
+      if (threadId) await adapter.unsubscribeThread?.({ correlationId, threadId }).catch(() => undefined);
+      await rmdir(cwd).catch(() => undefined);
+    }
+  }
+
+  async getRoleCapabilities(rootPath: string): Promise<{
+    skills: Array<{ id: string; name: string; path: string; description: string; enabled: true }>;
+    tools: string[];
+  }> {
+    const adapter = await this.adapter();
+    const inventory = requireSuccessfulResult(await adapter.runtimeInfo({ correlationId: `role-capabilities-${Date.now()}`, includeToolConfiguration: true, cwd: rootPath }), 'runtimeInfo');
+    if (!Array.isArray(inventory.conversation_skill_catalog)) throw new Error('role_skill_catalog_unavailable');
+    const skills = inventory.conversation_skill_catalog.map(value => {
+      const item = record(value);
+      if (typeof item?.name !== 'string' || typeof item.path !== 'string') throw new Error('role_skill_catalog_invalid');
+      return {
+        id: item.name,
+        name: item.name,
+        path: item.path,
+        description: typeof item.description === 'string' ? item.description : '',
+        enabled: true as const
+      };
+    });
+    return { skills, tools: ['project-read', 'project-write', 'shell', 'web-search'] };
   }
 
   async getRuntimeInfo({ probe }: { probe: boolean }): Promise<RuntimeInfoUi> {

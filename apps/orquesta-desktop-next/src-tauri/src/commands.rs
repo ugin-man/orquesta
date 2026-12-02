@@ -1065,6 +1065,12 @@ fn core_method_requires_selected_root(method: &str) -> bool {
             | "workflow.batch.start"
             | "workflow.batch.cancel"
             | "workflow.result.read"
+            | "assistant.initialize"
+            | "assistant.context.read"
+            | "assistant.context.save"
+            | "assistant.requests.read"
+            | "assistant.requests.update"
+            | "assistant.planning.start"
     )
 }
 

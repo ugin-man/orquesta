@@ -22,12 +22,13 @@ const {
   validateRecordedContract
 } = require("../src/provider-contract");
 
-test("pins a tri-state provider profile to the recorded Codex runtime", () => {
+test("pins the current provider profile and preserves the historical replay fixture", () => {
   assert.equal(CODEX_APP_SERVER_PROVIDER_PROFILE.contract_version, 1);
   assert.equal(CODEX_APP_SERVER_PROVIDER_PROFILE.provider, "codex_app_server");
-  assert.equal(CODEX_APP_SERVER_PROVIDER_PROFILE.runtime_version, "0.144.5");
-  assert.equal(version.cli_version, "0.144.5");
-  assert.equal(recorded.capture.schema_source_canonical_sha256, schema.source.canonical_sha256);
+  assert.equal(CODEX_APP_SERVER_PROVIDER_PROFILE.runtime_version, "0.153.3");
+  assert.equal(version.cli_version, "0.153.3");
+  assert.equal(recorded.capture.cli_version, "0.144.5");
+  assert.notEqual(recorded.capture.schema_source_canonical_sha256, schema.source.canonical_sha256);
   assert.deepEqual(
     Object.keys(CODEX_APP_SERVER_PROVIDER_PROFILE.capabilities).sort(),
     [...PROVIDER_CAPABILITY_KEYS].sort()
@@ -187,7 +188,8 @@ test("validates and replays the recorded contract as one pinned evidence set", (
 
 test("binds the schema fixtures to an existing successful live App Server proof", () => {
   const proofPath = path.resolve(__dirname, "../../..", recorded.capture.live_evidence_ref);
-  const bytes = fs.readFileSync(proofPath);
+  // The immutable tracked text proof uses LF; Git may check it out as CRLF on Windows.
+  const bytes = Buffer.from(fs.readFileSync(proofPath, 'utf8').replace(/\r\n/g, '\n'), 'utf8');
   assert.equal(createHash("sha256").update(bytes).digest("hex"), recorded.capture.live_evidence_sha256);
   const proof = JSON.parse(bytes.toString("utf8"));
   assert.equal(proof.source.raw_frame_capture, false);

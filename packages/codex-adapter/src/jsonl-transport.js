@@ -272,8 +272,13 @@ function createJsonlTransport({
       try {
         writeMessage(frame);
       } catch (error) {
+        const waiting = pending.get(id);
         pending.delete(id);
-        return Promise.reject(error);
+        waiting?.reject(error);
+        // The observer may already have rejected this promise through fail().
+        // Returning a different rejected promise orphaned the first rejection
+        // and could terminate Core before its normal error recovery ran.
+        return promise;
       }
       return promise;
     },

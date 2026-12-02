@@ -276,19 +276,19 @@ function createSdkAdapter({
     setThreadName: ({ correlationId }) => unsupported(
       "setThreadName",
       correlationId,
-      "Codex SDK 0.144.5 does not expose persisted thread naming."
+      "Codex SDK 0.153.3 does not expose persisted thread naming."
     ),
 
     archiveThread: ({ correlationId }) => unsupported(
       "archiveThread",
       correlationId,
-      "Codex SDK 0.144.5 does not expose persisted thread archival."
+      "Codex SDK 0.153.3 does not expose persisted thread archival."
     ),
 
     listThreads: ({ correlationId }) => unsupported(
       "listThreads",
       correlationId,
-      "Codex SDK 0.144.5 does not expose persisted thread listing."
+      "Codex SDK 0.153.3 does not expose persisted thread listing."
     ),
 
     startTurn: ({
@@ -341,7 +341,7 @@ function createSdkAdapter({
     steerTurn: ({ correlationId }) => unsupported(
       "steerTurn",
       correlationId,
-      "Codex SDK 0.144.5 does not expose turn steering."
+      "Codex SDK 0.153.3 does not expose turn steering."
     ),
 
     interruptTurn: ({ correlationId, threadHandle, threadId }) => {
@@ -365,7 +365,7 @@ function createSdkAdapter({
     respondToApproval: ({ correlationId }) => unsupported(
       "respondToApproval",
       correlationId,
-      "Codex SDK 0.144.5 does not expose direct approval relay."
+      "Codex SDK 0.153.3 does not expose direct approval relay."
     ),
 
     subscribeEvents: ({ correlationId, listener }) => {
@@ -379,40 +379,40 @@ function createSdkAdapter({
     readActualModel: ({ correlationId }) => unsupported(
       "readActualModel",
       correlationId,
-      "Codex SDK 0.144.5 provides no independent actual-model evidence."
+      "Codex SDK 0.153.3 provides no independent actual-model evidence."
     ),
 
     readThread: ({ correlationId }) => unsupported(
       "readThread",
       correlationId,
-      "Codex SDK 0.144.5 does not expose canonical thread history reads."
+      "Codex SDK 0.153.3 does not expose canonical thread history reads."
     ),
 
     listThreadTurns: ({ correlationId }) => unsupported(
       "listThreadTurns",
       correlationId,
-      "Codex SDK 0.144.5 does not expose persisted turn history paging."
+      "Codex SDK 0.153.3 does not expose persisted turn history paging."
     ),
 
     readAccount: ({ correlationId }) => unsupported(
       "readAccount",
       correlationId,
-      "Codex SDK 0.144.5 does not expose App Server account state."
+      "Codex SDK 0.153.3 does not expose App Server account state."
     ),
 
     startLogin: ({ correlationId }) => unsupported(
       "startLogin",
       correlationId,
-      "Codex SDK 0.144.5 does not expose App Server login."
+      "Codex SDK 0.153.3 does not expose App Server login."
     ),
 
     runtimeInfo: ({ correlationId }) => success("runtimeInfo", correlationId, {
       adapter_package: ADAPTER_PACKAGE.name,
       adapter_package_version: ADAPTER_PACKAGE.version,
       sdk_package: "@openai/codex-sdk",
-      sdk_version: "0.144.5",
+      sdk_version: "0.153.3",
       codex_package: "@openai/codex",
-      codex_version: "0.144.5",
+      codex_version: "0.153.3",
       runtime_package: null,
       runtime_package_version: null,
       target_triple: null,
