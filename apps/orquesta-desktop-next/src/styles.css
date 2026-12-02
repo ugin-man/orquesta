@@ -942,6 +942,8 @@ button.project-tree-row:hover, button.project-tree-row:focus-visible { backgroun
 .luca-project-observation { box-sizing: border-box; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: min(100%, var(--conversation-column-width, 100%)); margin: 0 auto 8px; padding: 6px 10px; color: inherit; font: 11px/1.5 var(--sans); }
 .luca-project-observation span { flex: 1; min-width: 14ch; }
 .luca-project-observation b { margin-inline-end: 7px; }
+.luca-observation-source { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: inherit; }
+.luca-project-observation > [role="status"] { flex-basis: 100%; }
 .luca-project-observation button { background: transparent; color: inherit; border: 0; padding: 4px; text-decoration: underline; cursor: pointer; }
 .luca-project-observation .observation-dismiss svg { width: 13px; height: 13px; vertical-align: middle; }
 .project-record-card header b { color: #51506b; font: 700 10px/1.3 var(--mono); text-transform: uppercase; }

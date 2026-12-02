@@ -283,6 +283,7 @@ export interface ProjectMapReadModel {
   filesSource?: 'inventory' | 'filesystem';
   filesPartial?: boolean;
   activities: ProjectActivityEntry[];
+  activitiesPartial?: boolean;
   testFiles?: { count: number; evidenceRefs: string[] } | null;
 }
 

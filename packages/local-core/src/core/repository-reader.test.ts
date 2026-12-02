@@ -1,9 +1,12 @@
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import executionKernel from '@orquesta/execution-kernel';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import { projectSnapshotFromDocuments, readRepositorySnapshot } from './repository-reader';
+import { RepositoryRuntime } from './repository-runtime';
+import { recordDirectProjectDecision } from './direct-project-decisions';
 import { establishRuntimeBinding, readRuntimeBindingEvidence } from './runtime-binding-store';
 
 const temporaryRoots: string[] = [];
@@ -652,6 +655,53 @@ describe('repository reader', () => {
     expect(await readFile(path.join(state, 'agents.json'))).toEqual(agentsBytes);
     expect(await readFile(path.join(state, 'placement-tasks.json'))).toEqual(tasksBytes);
   });
+
+  test('publishes a recorded invoice rounding trial and its predecessor through the repository watcher', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'orquesta-invoice-rounding-'));
+    temporaryRoots.push(root);
+    await writeLiveAuthority(root);
+    const source = { projectId: PROJECT_ID, agentId: 'p3-assistant' as const, threadId: 'billing-chat' };
+    const prior = recordDirectProjectDecision(root, { ...source, messageId: 'rounding-policy', turnId: 'policy-turn' }, {
+      summary: 'Round tax on each unit.',
+      evidence: [],
+    });
+    const runtime = new RepositoryRuntime();
+    const onSnapshot = vi.fn();
+    runtime.subscribe(onSnapshot);
+    try {
+      const snapshot = await runtime.select({ projectId: PROJECT_ID, rootPath: root });
+      expect(snapshot.projectMap?.activities.map(entry => entry.id)).toEqual([prior.id]);
+      await writeFile(path.join(root, 'compare-rounding.mjs'), `
+        const unitPrice = 5;
+        const units = 3;
+        const taxRate = 0.1;
+        console.log(JSON.stringify({
+          perUnit: units * Math.round(unitPrice * taxRate),
+          invoice: Math.round(unitPrice * units * taxRate)
+        }));
+      `);
+      const output = execFileSync(process.execPath, ['compare-rounding.mjs'], { cwd: root, encoding: 'utf8' });
+      const { perUnit, invoice } = JSON.parse(output);
+      expect({ perUnit, invoice }).toEqual({ perUnit: 3, invoice: 2 });
+      await writeFile(path.join(root, 'rounding-result.json'), output);
+      const outcome = recordDirectProjectDecision(root, { ...source, messageId: 'rounding-result', turnId: 'trial-turn' }, {
+        kind: 'trial',
+        summary: `Unit rounding charged ${perUnit}¢ and invoice rounding charged ${invoice}¢.`,
+        supersedes: [prior.id],
+        evidence: [{ label: 'Rounding comparison', url: 'rounding-result.json' }],
+      });
+      await vi.waitFor(() => expect(onSnapshot).toHaveBeenCalledWith(expect.objectContaining({
+        projectMap: expect.objectContaining({
+          activities: expect.arrayContaining([expect.objectContaining({
+            id: outcome.id, kind: 'trial', title: outcome.title, source: 'rounding-result',
+            supersedes: [prior.id], evidenceRefs: ['rounding-result.json'],
+          })]),
+        }),
+      })), { timeout: 5_000 });
+    } finally {
+      await runtime.stop();
+    }
+  }, 10_000);
 
   test('reads optional user-facing ledgers from their canonical paths', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'orquesta-reader-attention-'));
