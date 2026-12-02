@@ -1027,8 +1027,14 @@ button.project-tree-row:hover, button.project-tree-row:focus-visible { backgroun
 .history-agent-entry b { overflow: hidden; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .history-agent-entry small { color: #77768c; font: 7px/1 var(--mono); text-transform: uppercase; }
 .history-conversations { grid-template-columns: 180px minmax(0,1fr); }
-.history-conversation-column { min-width: 0; min-height: 0; display: grid; grid-template-rows: 53px minmax(0,1fr); }
-.history-conversation-column > .evidence-search { width: auto; margin: 8px 18px; }
+.history-conversation-column { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.history-conversation-tools,.history-conversation-tools form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.history-conversation-tools { padding: 8px 12px; }
+.history-conversation-tools button,.history-older-messages { padding: 6px 10px; }
+.history-conversation-column .evidence-messages { flex: 1; }
+.history-older-messages { align-self: start; margin: 6px 12px; }
+.history-source-reference { margin: 0; padding: 8px 12px; overflow-wrap: anywhere; font-size: 12px; }
+.evidence-message.is-source-message { outline: 2px solid var(--blue); outline-offset: -2px; }
 .history-evidence-grid { min-width: 0; min-height: 0; display: grid; grid-template-columns: minmax(0,1fr) 280px; gap: 14px; overflow: auto; padding: 18px; }
 .history-evidence-grid .inspection-records { border: 1px solid #ceced5; }
 .history-evidence-entry { padding: 15px 16px; border-bottom: 1px solid #e0e0e4; }
