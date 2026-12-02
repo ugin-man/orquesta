@@ -1,3 +1,4 @@
+import { assignmentProposalTool } from './assignment-proposal-tool';
 import business from '@orquesta/business-orchestrator';
 import { P3_COORDINATOR_ID, type AssistantRequestItem, type AssignmentPlanningIntent, type AssignmentPlanningStart,
   type AssignmentPlanningView, type AssignmentProposal } from '../contracts/p3-assistant';
@@ -22,23 +23,6 @@ Suggested model IDs and reasoning efforts must come from the supplied runtime ca
 export class CoordinatorContextStore extends RoleContextStore {
   constructor() { super(P3_COORDINATOR_ID, 'coordinator', COORDINATOR_ROLE, ['53370a17e335a99315f29914d5595f6a78462ffe1c0617adf076593d128c0138', 'c965d5ac6311ac58788b50e09c93e8e7f5a52960a84dd2e4f0fc23d308ea204a', '6e521c8f367bbc24e67af96426223c15372cf3001fdf98bbfb2ce130841821cd', 'e11dfdb7f2ce87c9a1d2f5640669ee606a46f95d9a83669ae46aac00b8e69b5c']); }
 }
-
-const string = { type: 'string', minLength: 1, maxLength: 2000 };
-const strings = { type: 'array', items: string };
-const nullable = { type: ['string', 'null'], maxLength: 256 };
-export const assignmentProposalTool = { type: 'function', name: 'orquesta_assignment_propose',
-  description: 'Save the assignment proposal for the host-bound request revision. This registers no specialists and starts no implementation. Use short stable IDs for specialists and steps. Every step must name a proposed specialist; dependencies must be acyclic. Use null for deferred model settings or a new specialist without an existing agent ID.',
-  inputSchema: { type: 'object', additionalProperties: false, required: ['summary', 'acceptanceCriteria', 'specialists', 'steps', 'openQuestions'],
-    properties: { summary: string, acceptanceCriteria: { ...strings, minItems: 1 }, openQuestions: strings,
-      specialists: { type: 'array', minItems: 1, items: { type: 'object', additionalProperties: false,
-        required: ['id', 'title', 'specialty', 'existingAgentId', 'model', 'effort', 'contextRefs', 'requiredSkills', 'requiredTools'],
-        properties: { id: string, title: string, specialty: string, existingAgentId: nullable, model: nullable, effort: nullable,
-          contextRefs: strings, requiredSkills: strings, requiredTools: strings } } },
-      steps: { type: 'array', minItems: 1, items: { type: 'object', additionalProperties: false,
-        required: ['id', 'title', 'description', 'specialistId', 'dependsOn'],
-        properties: { id: string, title: string, description: string, specialistId: string, dependsOn: strings } } },
-    } },
-};
 
 type Candidate = { id: string; title: string; specialty: string; model?: string; effort?: string | null; skills?: string[] };
 type Runtime = Pick<DesktopCodexService, 'sendMessage' | 'getRuntimeInfo' | 'readTurnStatus' | 'interruptTurn'> & Partial<Pick<DesktopCodexService, 'getRoleCapabilities' | 'isThreadBusy'>>;
@@ -179,7 +163,7 @@ export class CoordinatorPlanning {
         prepareConversation: fingerprint => this.prepare(rootPath, projectId, intent, fingerprint) };
       try {
         await this.contexts.prepareProject(rootPath, projectId);
-        try { input.threadId = (await this.sessions.resolveActiveSession(rootPath, projectId, P3_COORDINATOR_ID)).threadId; }
+        try { input.threadId = (await this.sessions.resolveDispatchSession(rootPath, projectId, P3_COORDINATOR_ID)).threadId; }
         catch (error) { if (!(error instanceof SessionBindingResolutionError) || error.code !== 'SESSION_BINDING_ACTIVE_OWNER_MISSING') throw error; }
         if (input.threadId && await this.runtime.isThreadBusy?.(input.threadId)) return;
         await this.runtime.sendMessage(input);

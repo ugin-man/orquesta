@@ -18,6 +18,7 @@ import {
 } from './runtime-binding-store';
 import {
   SessionBindingStore,
+  sessionBindingLineage,
   type SessionBindingReadResult
 } from './session-binding-store';
 
@@ -364,18 +365,18 @@ class FoundationSessionAdapter {
     if (read.status !== 'ready') this.#failState(read);
     const matches = read.state.sessions.filter((binding) => (
       binding.agent_id === input.agentId
-      && binding.profile_id === `foundation:${input.agentId}:v1`
       && binding.runtime_authority_id === this.#runtimeEvidence.binding.runtime_authority_id
       && binding.handoff_status === 'accepted'
       && binding.binding_status === 'bound'
       && binding.ownership_status === 'owner'
-      && binding.rotation_state === 'active'
-      && binding.accepts_new_work
     ));
     if (matches.length > 1) {
       fail('FOUNDATION_SESSION_OWNER_AMBIGUOUS', `Foundation agent ${input.agentId} has multiple active owner sessions`);
     }
-    return matches.length === 0 ? null : acceptedFoundation(matches[0]);
+    if (!matches.length) return null;
+    const admission = sessionBindingLineage(read.state.sessions, matches[0]).at(-1);
+    return admission?.session_generation === 1 && admission.profile_id === `foundation:${input.agentId}:v1`
+      ? acceptedFoundation(admission) : null;
   }
 
   async provisionFoundationAgent(input: {

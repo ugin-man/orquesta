@@ -28,6 +28,7 @@ import {
 import type { InspectionRuntimeBoundary } from './inspection-run-store';
 import { resolveDesktopSdkPackageRoot } from './runtime-location';
 import { verifyDesktopRuntimeIntegrity } from './runtime-integrity';
+import { SessionContinuity, isContinuityEvent, isContinuityTurn } from './session-continuity';
 import { portableJoin } from '../shared/portable-path';
 import {
   AttachmentCapabilityBroker,
@@ -205,6 +206,7 @@ function requireSelectedProjectRuntimeProfile(
   expected?: {
     sandbox?: DesktopRuntimeSendInput['sandbox'];
     approvalPolicy?: DesktopRuntimeSendInput['approvalPolicy'];
+    allowNoEnvironment?: boolean;
   },
 ): UnknownRecord {
   const profile = record(result.runtime_profile);
@@ -216,8 +218,8 @@ function requireSelectedProjectRuntimeProfile(
     profile?.runtime_workspace_roots,
     'provider_workspace_roots_mismatch'
   );
-  if (workspaceRoots.length !== 1
-    || comparableAbsolutePath(workspaceRoots[0]) !== comparableAbsolutePath(rootPath)) {
+  if (!(expected?.allowNoEnvironment && workspaceRoots.length === 0)
+    && (workspaceRoots.length !== 1 || comparableAbsolutePath(workspaceRoots[0]) !== comparableAbsolutePath(rootPath))) {
     throw new Error('provider_workspace_roots_mismatch: Codex App Server did not isolate the selected project root');
   }
   const instructionSources = requiredAbsolutePathArray(
@@ -652,6 +654,7 @@ export function projectConversation(
   const turns = Array.isArray(thread.turns) ? thread.turns.flatMap((turn) => record(turn) ?? []) : [];
   const messages: ConversationMessage[] = [];
   for (const turn of turns) {
+    if (isContinuityTurn(turn)) continue;
     const turnId = nonEmptyString(turn.id);
     const items = Array.isArray(turn.items) ? turn.items.flatMap((item) => record(item) ?? []) : [];
     let targetAgentId = defaultTargetAgentId;
@@ -790,6 +793,7 @@ export function projectStructuredActivities(
   const activities: ConversationActivityBackfillRecord[] = [];
   let sequence = 0;
   for (const turn of turns) {
+    if (isContinuityTurn(turn)) continue;
     const turnId = nonEmptyString(turn.id);
     if (!turnId) continue;
     const items = Array.isArray(turn.items) ? turn.items.flatMap((item) => record(item) ?? []) : [];
@@ -923,6 +927,9 @@ export class DesktopCodexService {
   private shutdownPromise: Promise<void> | null = null;
   private runtimeStarted = false;
   private shutdownRequested = false;
+  private readonly stopping = new AbortController();
+  private continuity: SessionContinuity | null = null;
+  private readonly continuityThreads = new Set<string>();
   private integrity: RuntimeInfoUi['integrity'] = 'unverified';
 
   constructor(options: DesktopCodexServiceOptions = {}) {
@@ -935,6 +942,15 @@ export class DesktopCodexService {
     this.messageLedger = options.messageLedger === undefined
       ? (this.providedAdapter ? null : new MessageLedger({ now: this.options.now }))
       : options.messageLedger;
+  }
+
+  /** Enabled by Core, which holds the project writer lease for sends. */
+  enableSessionContinuity(): void {
+    this.continuity ??= new SessionContinuity();
+  }
+
+  cancelSessionContinuityWaits(): void {
+    this.stopping.abort();
   }
 
   subscribe(listener: (notification: DesktopRuntimeNotification) => void): () => void {
@@ -1084,6 +1100,10 @@ export class DesktopCodexService {
                 if (isCoreEvent(frame) && frame.type === 'runtime.notification') this.emit(frame.notification);
                 return;
               }
+              // Raw frames have no Core correlation. Keep private checkpoint
+              // and handoff activity out of the user's live turn journal.
+              if (event.type === 'provider_event' && typeof event.thread_id === 'string'
+                && this.continuityThreads.has(event.thread_id)) return;
               this.eventQueue = this.eventQueue
                 .then(() => this.handleAdapterEvent(event))
                 .catch((error: unknown) => {
@@ -1146,7 +1166,8 @@ export class DesktopCodexService {
       }
       return current.promise;
     }
-    const promise = this.performSendMessage(normalized);
+    const send = (timeout?: AbortSignal) => this.performSendMessage(normalized, timeout);
+    const promise = this.continuity ? this.continuity.serialize(normalized, send) : send();
     this.trackActiveOperation(promise);
     this.dispatchByMessage.set(dispatchKey, { actionFingerprint: computedFingerprint, promise });
     while (this.dispatchByMessage.size > DISPATCH_CACHE_LIMIT) {
@@ -1170,7 +1191,7 @@ export class DesktopCodexService {
     messageId: string;
     actionFingerprint: string;
     selectedContextIds: string[];
-  }): Promise<{
+  }, continuityTimeout?: AbortSignal): Promise<{
     threadId: string;
     turnId: string;
     modelEvidence: RuntimeModelEvidence;
@@ -1232,17 +1253,25 @@ export class DesktopCodexService {
         );
       }
     }
-    if (!prior) {
-      const claimed = await this.recordDelivery(delivery, 'queued');
-      if (!claimed) {
-        this.deliveryByCorrelation.delete(input.correlationId);
-        throw new DispatchOutcomeUnknownError(
-          new Error('Another Core process already claimed this exact provider dispatch')
-        );
+    let deliveryClaimed = prior !== null;
+    const claimDelivery = async () => {
+      if (deliveryClaimed) return;
+      if (!await this.recordDelivery(delivery, 'queued')) {
+        throw new DispatchOutcomeUnknownError(new Error('Another Core process already claimed this exact provider dispatch'));
       }
+      deliveryClaimed = true;
+    };
+    // A restart during rotation must leave the real message unstarted and
+    // available to the native outbox or the planning queue. Claim its
+    // delivery after the handoff, before any real turn can be submitted.
+    try {
+      if (!(this.continuity && input.threadId)) await claimDelivery();
+    } catch (error) {
+      this.deliveryByCorrelation.delete(input.correlationId);
+      throw error;
     }
     if (this.shutdownRequested) {
-      await this.recordDelivery(delivery, 'failed', 'runtime_shutting_down');
+      if (deliveryClaimed) await this.recordDelivery(delivery, 'failed', 'runtime_shutting_down');
       this.deliveryByCorrelation.delete(input.correlationId);
       throw new DispatchTerminalError(
         'runtime_shutting_down',
@@ -1255,6 +1284,10 @@ export class DesktopCodexService {
       const result = await this.dispatchMessage({
         ...input,
         threadId: recoverableThreadId ?? input.threadId,
+        routeBoundSession: input.threadId !== null,
+        pinnedThread: recoverableThreadId !== null,
+        continuityTimeout,
+        claimDelivery,
         onThreadReady: async (threadId) => {
           delivery.threadId = threadId;
           await this.recordDelivery(delivery, 'thread_ready');
@@ -1288,7 +1321,7 @@ export class DesktopCodexService {
       return result;
     } catch (error) {
       if (error instanceof AttachmentPreDispatchError || error instanceof DispatchTerminalError) {
-        await this.recordDelivery(delivery, 'failed', error.code);
+        if (deliveryClaimed) await this.recordDelivery(delivery, 'failed', error.code);
         this.deliveryByCorrelation.delete(input.correlationId);
         throw error;
       }
@@ -1366,8 +1399,95 @@ export class DesktopCodexService {
     throw new Error('dispatch_outcome_unknown');
   }
 
+  private async routePersistentSession(
+    adapter: CanonicalCodexAdapter,
+    input: DesktopRuntimeSendInput & { threadId: string; pinnedThread: boolean; continuityTimeout?: AbortSignal },
+    params: UnknownRecord,
+    threadTools: UnknownRecord[]
+  ) {
+    const correlationId = `${input.correlationId}:continuity`;
+    const read = async (threadId: string, includeTurns: boolean) => {
+      const result = requireSuccessfulResult(await adapter.readThread({ correlationId, threadId, includeTurns }), 'readThread');
+      const thread = record(result.thread);
+      const cwd = nonEmptyString(thread?.cwd);
+      if (!thread || thread.id !== threadId || !cwd || comparableAbsolutePath(cwd) !== comparableAbsolutePath(input.rootPath)) {
+        throw new Error('session_continuity_provider_thread_mismatch');
+      }
+      return thread;
+    };
+    return this.continuity!.route({ ...input, pinned: input.pinnedThread }, {
+      status: async threadId => {
+        const status = nonEmptyString(record((await read(threadId, false)).status)?.type) ?? 'unknown';
+        if (status !== 'idle') return status;
+        // turn/start can acknowledge before thread status changes to active.
+        // Check the exact accepted turn before another send can reach App Server,
+        // where a second turn/start on a busy thread would steer the first.
+        const accepted = [...this.deliveryByCorrelation.values()].find(delivery =>
+          delivery.threadId === threadId && delivery.turnId && delivery.projectId === input.projectId);
+        if (!accepted?.turnId) return status;
+        const turnStatus = await this.readTurnStatus(threadId, accepted.turnId);
+        return ['completed', 'failed', 'interrupted'].includes(turnStatus ?? '') ? status : 'active';
+      },
+      turns: async (threadId, cursor, limit) => {
+        if (!adapter.listThreadTurns) throw new Error('session_continuity_paginated_history_unavailable');
+        const response = requireSuccessfulResult(await adapter.listThreadTurns({
+          correlationId, threadId, cursor, limit, sortDirection: 'desc', itemsView: 'full'
+        }), 'listThreadTurns');
+        return { turns: requireCompleteThreadTurns(response.turns, limit), next: nullableString(response.next_cursor) };
+      },
+      create: async () => {
+        const result = requireSuccessfulResult(await adapter.createThread({
+          correlationId, requestedModel: input.requestedModel, recommendedModel: input.recommendedModel,
+          params: { ...params, historyMode: 'paginated', dynamicTools: threadTools }
+        }), 'createThread');
+        requireSelectedProjectRuntimeProfile(result, input.rootPath, input);
+        const id = nonEmptyString(result.thread_id);
+        if (!id) throw new Error('session_continuity_successor_identity_missing');
+        // 0.153.3 needs a metadata row and a persisted rollout before it
+        // can reopen an empty paginated thread after a restart.
+        requireSuccessfulResult(await adapter.setThreadName({
+          correlationId, threadId: id, name: input.threadTitle ?? `Orquesta ${input.targetAgentId}`
+        }), 'setThreadName');
+        await read(id, true);
+        return id;
+      },
+      start: async (threadId, text, internalCorrelation) => {
+        this.continuityThreads.add(threadId);
+        const resumed = requireSuccessfulResult(await adapter.resumeThread({
+          correlationId: internalCorrelation, threadId, params: {
+            ...selectedProjectThreadBoundary(input.rootPath), excludeTurns: true
+          }
+        }), 'resumeThread');
+        requireSelectedProjectRuntimeProfile(resumed, input.rootPath, { allowNoEnvironment: true });
+        if (resumed.thread_id !== threadId) throw new Error('session_continuity_provider_thread_mismatch');
+        this.loadedThreadSignatures.delete(threadId);
+        const started = requireSuccessfulResult(await adapter.startTurn({
+          correlationId: internalCorrelation, threadId,
+          input: [{ type: 'text', text, text_elements: [] }],
+          params: {
+            clientUserMessageId: internalCorrelation,
+            sandboxPolicy: turnSandboxPolicy('read-only', input.rootPath), approvalPolicy: 'never',
+            environments: [],
+          },
+        }), 'startTurn');
+        const id = nonEmptyString(started.turn_id);
+        if (!id || started.thread_id !== threadId) throw new Error('session_continuity_turn_identity_missing');
+        return id;
+      },
+      release: async threadId => {
+        this.loadedThreadSignatures.delete(threadId);
+        await adapter.unsubscribeThread?.({ correlationId, threadId }).catch(() => undefined);
+        this.continuityThreads.delete(threadId);
+      }
+    }, AbortSignal.any([this.stopping.signal, ...(input.continuityTimeout ? [input.continuityTimeout] : [])]));
+  }
+
   private async dispatchMessage(input: DesktopRuntimeSendInput & {
     onTurnStarting?: (threadId: string) => Promise<void> | void;
+    routeBoundSession: boolean;
+    pinnedThread: boolean;
+    continuityTimeout?: AbortSignal;
+    claimDelivery: () => Promise<void>;
   }): Promise<{
     threadId: string;
     turnId: string;
@@ -1388,13 +1508,6 @@ export class DesktopCodexService {
       ...(conversation.access === 'project-work' ? { nativeAgentPolicy: 'disabled' as const } : {})
     };
     const adapter = await this.adapter();
-    let preparedAttachments: Awaited<ReturnType<AttachmentCapabilityBroker['prepareDispatch']>>;
-    try {
-      preparedAttachments = await this.attachmentBroker.prepareDispatch(input.attachments);
-    } catch (error) {
-      throw new AttachmentPreDispatchError(error);
-    }
-    const attachmentGuide = providerAttachmentGuide(preparedAttachments);
     const projectBoundary = selectedProjectThreadBoundary(input.rootPath);
     const params: UnknownRecord = { ...projectBoundary };
     if (conversation?.access === 'project-work' && !isP3Specialist(input.targetAgentId)) throw new Error('specialist_work_capability_required');
@@ -1407,7 +1520,7 @@ export class DesktopCodexService {
       params.config = { ...record(params.config), agents: { enabled: false } };
     }
     const modelIdentity = runtimeModelIdentity(input.requestedModel);
-    if (!input.threadId) params.dynamicTools = [
+    const threadTools = [
       attachmentToolDefinition(), ...(conversation?.tools ?? []), ...(conversation?.additionalThreadTools ?? [])
     ];
     if (input.requestedModel) params.model = input.requestedModel;
@@ -1416,6 +1529,20 @@ export class DesktopCodexService {
     if (input.sandbox) params.sandbox = input.sandbox;
     if (input.approvalPolicy) params.approvalPolicy = input.approvalPolicy;
     if ('serviceTier' in input) params.serviceTier = input.serviceTier ?? null;
+    if (this.continuity && input.routeBoundSession && input.threadId) {
+      try {
+        const owner = await this.routePersistentSession(adapter, { ...input, threadId: input.threadId }, params, threadTools);
+        input = { ...input, ...owner };
+      } catch (error) {
+        throw new DispatchTerminalError('session_continuity_unavailable',
+          error instanceof Error ? error.message : String(error), input.messageId!, input.actionFingerprint!);
+      }
+      if (input.attachments.some(attachment => attachment.kind === 'text') && input.attachmentToolState !== 'supported') {
+        throw new DispatchTerminalError('SESSION_BINDING_ATTACHMENT_TOOL_UNSUPPORTED',
+          'この会話は通常ファイル添付に未対応です。新しい会話で利用できます', input.messageId!, input.actionFingerprint!);
+      }
+    }
+    if (!input.threadId) params.dynamicTools = threadTools;
     if (!input.threadId && input.actionFingerprint) {
       params.threadSource = providerThreadSourceIdentity({
         projectId: input.projectId,
@@ -1423,6 +1550,14 @@ export class DesktopCodexService {
         actionFingerprint: input.actionFingerprint
       });
     }
+    await input.claimDelivery();
+    let preparedAttachments: Awaited<ReturnType<AttachmentCapabilityBroker['prepareDispatch']>>;
+    try {
+      preparedAttachments = await this.attachmentBroker.prepareDispatch(input.attachments);
+    } catch (error) {
+      throw new AttachmentPreDispatchError(error);
+    }
+    const attachmentGuide = providerAttachmentGuide(preparedAttachments);
     const loadSignature = JSON.stringify([
       projectBoundary,
       input.recommendedModel,
@@ -1468,9 +1603,11 @@ export class DesktopCodexService {
     // Resume can return a previously loaded thread's old model/access. Update
     // its supported settings explicitly, then read them back before any turn.
     if (input.threadId && threadResult && adapter.updateThreadSettings) {
-      requireSelectedProjectRuntimeProfile(threadResult, input.rootPath);
+      const restoreEnvironment = Boolean(this.continuity && input.routeBoundSession);
+      requireSelectedProjectRuntimeProfile(threadResult, input.rootPath, { allowNoEnvironment: restoreEnvironment });
       requireSuccessfulResult(await adapter.updateThreadSettings({ correlationId: `${input.correlationId}:settings`, threadId,
         params: { ...(input.requestedModel ? { model: input.requestedModel } : {}), ...(input.effort ? { effort: input.effort } : {}),
+          ...(restoreEnvironment ? { cwd: projectBoundary.cwd } : {}),
           ...(input.sandbox ? { sandboxPolicy: turnSandboxPolicy(input.sandbox, input.rootPath) } : {}),
           ...(input.approvalPolicy ? { approvalPolicy: input.approvalPolicy } : {}) } }), 'updateThreadSettings');
       threadResult = requireSuccessfulResult(await adapter.resumeThread({ correlationId: `${input.correlationId}:settings-readback`, threadId,
@@ -1479,6 +1616,9 @@ export class DesktopCodexService {
     if (threadResult) requireSelectedProjectRuntimeProfile(threadResult, input.rootPath, {
       sandbox: input.sandbox,
       approvalPolicy: input.approvalPolicy,
+      // The internal handoff has no execution environment. The user turn
+      // below restores only the selected project's root atomically.
+      allowNoEnvironment: Boolean(this.continuity && input.routeBoundSession),
     });
     const evidence = threadResult
       ? modelEvidenceFromThreadResult(threadResult, input.recommendedModel, input.requestedModel)
@@ -1508,6 +1648,7 @@ export class DesktopCodexService {
     this.evidenceByThread.set(threadId, evidence);
     this.projectByThread.set(threadId, input.projectId);
     this.targetByThread.set(threadId, input.targetAgentId);
+    this.continuityThreads.delete(threadId);
     await input.onTurnStarting?.(threadId);
     const turnStartedAt = this.options.now().getTime();
     let turnResult: UnknownRecord;
@@ -1546,6 +1687,9 @@ export class DesktopCodexService {
         ],
         params: {
           clientUserMessageId: input.messageId ?? input.correlationId,
+          ...(this.continuity && input.routeBoundSession ? {
+            cwd: projectBoundary.cwd, runtimeWorkspaceRoots: projectBoundary.runtimeWorkspaceRoots
+          } : {}),
           ...(conversation?.outputSchema ? { outputSchema: conversation.outputSchema } : {}),
           ...(input.effort ? { effort: input.effort } : {}),
           ...(input.requestedModel ? { model: input.requestedModel } : {}),
@@ -1717,6 +1861,18 @@ export class DesktopCodexService {
   }
 
   async isThreadBusy(threadId: string): Promise<boolean> {
+    if (this.continuity) {
+      try {
+        const result = requireSuccessfulResult(await (await this.adapter()).readThread({
+          correlationId: `busy:${randomUUID()}`, threadId, includeTurns: false
+        }), 'readThread');
+        const thread = record(result.thread);
+        const status = record(thread?.status)?.type;
+        return thread?.id !== threadId || (status !== 'idle' && status !== 'notLoaded');
+      } catch {
+        return true;
+      }
+    }
     const status = await this.readInspectionThread({ correlationId: `busy:${randomUUID()}`, threadId }).catch(() => null);
     return !status || status.status === 'in_progress' || status.status === 'unknown';
   }
@@ -2217,6 +2373,7 @@ export class DesktopCodexService {
     if (!type || !threadId) return;
     const turnId = nullableString(event.turn_id);
     const correlationId = nonEmptyString(event.correlation_id);
+    if (isContinuityEvent(correlationId)) return;
     const projectId = this.projectByThread.get(threadId);
     // App Server subscriptions are connection-wide. Only frames for a thread
     // explicitly admitted by this Desktop service may reach delivery state,
@@ -2406,6 +2563,7 @@ export class DesktopCodexService {
   shutdown(): Promise<void> {
     if (!this.shutdownPromise) {
       this.shutdownRequested = true;
+      this.cancelSessionContinuityWaits();
       this.shutdownPromise = (async () => {
         let shutdownError: Error | null = null;
         try {

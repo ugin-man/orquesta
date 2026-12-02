@@ -91,7 +91,7 @@ export class LucaSpecialistProvisioner {
         || !Array.isArray(result.task_ids) || result.task_ids.length !== 1) throw new Error(`Specialist registration did not complete: ${JSON.stringify(result)}`);
       agentId = String(result.agent_ids[0]); taskId = String(result.task_ids[0]);
     }
-    const active = await new SessionBindingResolver().resolveActiveSession(rootPath, projectId, agentId);
+    const active = await new SessionBindingResolver().resolveDispatchSession(rootPath, projectId, agentId);
     if (!specialist.existingAgentId && !startedWork && !registrationMessageId && !await this.ledger.read({ rootPath, messageId: execution.id })) {
       const bindings = await new SessionBindingStore().read(rootPath, projectId);
       if (bindings.status === 'ready') registrationMessageId = bindings.state.sessions.find(item => item.agent_id === agentId && item.ownership_status === 'owner')?.provisioning_request_id ?? null;

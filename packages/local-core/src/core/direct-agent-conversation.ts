@@ -2,7 +2,8 @@ import { ActiveHumanMessages, directDecisionReadTool, directDecisionRecordTool, 
 import type { ConversationRoleId, AssistantRequestItem } from '../contracts/p3-assistant';
 import { isP3Specialist } from '../contracts/p3-assistant';
 import type { PreparedConversation } from './desktop-codex-service';
-import { assignmentProposalTool, CoordinatorContextStore } from './coordinator-planning';
+import { assignmentProposalTool } from './assignment-proposal-tool';
+import { CoordinatorContextStore } from './coordinator-planning';
 import { specialistResultTool } from './specialist-execution';
 import { specialistContexts } from './luca-specialist-provisioner';
 import { projectReadTool, readAssistantProject } from './assistant-project-read';
