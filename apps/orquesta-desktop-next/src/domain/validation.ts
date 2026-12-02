@@ -587,10 +587,21 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
         completedAt: typeof run.completedAt === 'string' ? run.completedAt : null,
         errorMessage: typeof run.errorMessage === 'string' ? run.errorMessage : null,
       })) : [];
+  const projectInsight = parseLucaProjectInsight(value.projectInsight);
+  const activities = isRecord(value.projectMap) && Array.isArray(value.projectMap.activities)
+    ? value.projectMap.activities.filter(isRecord) : [];
+  const recentActivities = activities.slice(-4_096);
+  const recentIds = new Set(recentActivities.map(entry => entry.id));
+  const citedOlderIds = new Set(projectInsight?.evidence.flatMap(ref =>
+    ref.kind === 'record' && !recentIds.has(ref.recordId) ? [ref.recordId] : []));
+  const citedOlderActivities = citedOlderIds.size
+    ? activities.slice(0, -4_096).filter(entry => typeof entry.id === 'string' && citedOlderIds.delete(entry.id))
+    : [];
   const projectMap: WorkspaceSnapshot['projectMap'] = isRecord(value.projectMap) ? {
     filesSource: value.projectMap.filesSource === 'filesystem' ? 'filesystem' : 'inventory',
     filesPartial: value.projectMap.filesPartial === true || (Array.isArray(value.projectMap.files) && value.projectMap.files.length > 10_000),
-    activitiesPartial: Array.isArray(value.projectMap.activities) && value.projectMap.activities.length > 4_096,
+    activitiesPartial: value.projectMap.activitiesPartial === true
+      || (Array.isArray(value.projectMap.activities) && value.projectMap.activities.length > 4_096),
     testFiles: isRecord(value.projectMap.testFiles) && nonNegativeInteger(value.projectMap.testFiles.count)
       ? { count: value.projectMap.testFiles.count, evidenceRefs: Array.isArray(value.projectMap.testFiles.evidenceRefs)
           ? value.projectMap.testFiles.evidenceRefs.filter((ref): ref is string => typeof ref === 'string').slice(0, 8) : [] }
@@ -600,7 +611,7 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
         ? [{ path: entry.path, kind: entry.kind as 'file' | 'directory', ...(entry.kind === 'file' && entry.testFile === true ? { testFile: true } : {}) }]
         : []
     )) : [],
-    activities: Array.isArray(value.projectMap.activities) ? value.projectMap.activities.filter(isRecord).slice(-4_096).flatMap((entry) => {
+    activities: [...citedOlderActivities, ...recentActivities].flatMap((entry) => {
       if (!nonEmptyText(entry.id, 256) || !nonEmptyText(entry.kind, 128) || !nonEmptyText(entry.title, 1_024)) return [];
       return [{
         id: entry.id,
@@ -620,7 +631,7 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
         adopts: Array.isArray(entry.adopts) ? entry.adopts.filter((item): item is string => nonEmptyText(item, 256)).slice(0, 256) : [],
         related: Array.isArray(entry.related) ? entry.related.filter((item): item is string => nonEmptyText(item, 256)).slice(0, 256) : [],
       }];
-    }) : [],
+    }),
   } : undefined;
   return {
     project: {
@@ -654,7 +665,7 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
       && nonEmptyText(value.composerCapabilityConversation.threadId, 128)
       ? { agentId: value.composerCapabilityConversation.agentId, threadId: value.composerCapabilityConversation.threadId }
       : undefined,
-    projectInsight: parseLucaProjectInsight(value.projectInsight),
+    projectInsight,
     availableComposerCapabilities: Array.isArray(value.availableComposerCapabilities)
       ? value.availableComposerCapabilities.filter(isRecord).flatMap(entry => (
           entry.enabled === true && typeof entry.id === 'string' && /^[a-f0-9]{32}$/u.test(entry.id)
