@@ -25,9 +25,14 @@
 .message-sender { display: block; margin-bottom: 5px; font-size: 11px; font-weight: 500; color: #787488; }
 .v5-workspace-shell .orquesta-thread-message.orchestration-handoff .orquesta-thread-bubble { background: #eeedf6; border-inline-start: 2px solid #bbb5db; border-radius: 10px; }
 .message-handoff summary { cursor: pointer; }
-.message-handoff > div, .message-result-details { max-height: 220px; overflow-y: auto; overscroll-behavior: contain; }
+.message-handoff > div { max-height: 220px; overflow-y: auto; overscroll-behavior: contain; }
 .message-handoff > div { margin-top: 8px; }
 .message-result-details { margin-top: 8px; color: #787488; font-size: 12px; }
+.message-result-title { display: block; }
+.message-result-details section { margin-block: 8px; }
+.message-result-details h4, .message-result-details p { margin-block: 4px; }
+.assignment-artifact-button { overflow-wrap: anywhere; text-align: left; }
+.assignment-artifact-preview { max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-result-details summary { cursor: pointer; }
 .application-root[data-theme="dark"] .active-work-stack, .application-root[data-theme="dark"] .message-sender,
 .application-root[data-theme="dark"] .message-result-details { color: #b0acbf; }

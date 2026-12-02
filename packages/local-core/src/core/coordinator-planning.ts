@@ -139,13 +139,14 @@ export class CoordinatorPlanning {
   /** Called under the selected project's existing writer lease. One dispatch at
    * a time; the provider runs independently of the user's assistant turn. */
   async pump(rootPath: string, projectId: string) {
-    if (this.pumping.has(projectId)) return;
+    if (this.pumping.has(projectId)) return false;
     this.pumping.add(projectId);
     try {
       while (true) {
       const intake = await requestIntake(rootPath, projectId), data = intake.planning();
       let candidate: AssignmentPlanningIntent | undefined;
       let coordinatorBusy = false;
+      let pending = false;
       for (const intent of data.intents) {
         let record = await this.ledger.read({ rootPath, messageId: intent.id });
         this.assertRecord(record, projectId);
@@ -154,21 +155,27 @@ export class CoordinatorPlanning {
         const superseded = current?.status !== 'confirmed' || current.revision !== intent.request.revision;
         if (superseded && record && !terminal(record) && record.thread_id && record.turn_id) {
           await this.runtime.interruptTurn({ correlationId: `cancel-${intent.id}`, threadId: record.thread_id, turnId: record.turn_id });
-          return; // Wait for proven settlement before admitting the next request.
+          return true; // Wait for proven settlement before admitting the next request.
         }
-        if (record && !terminal(record) && record.state !== 'thread_ready') { coordinatorBusy = true; continue; }
+        if (record && !terminal(record) && record.state !== 'thread_ready') {
+          coordinatorBusy = true;
+          pending ||= Boolean(record.turn_id);
+          continue;
+        }
         if (terminal(record)) {
           const proposal = data.proposals[intent.id];
           if (this.execution && proposal && intent.request.executionMode === 'execute') {
-            await this.execution.advance(rootPath, projectId, intent, proposal, superseded);
-            await this.changed();
+            const before = JSON.stringify(intake.executions());
+            const settled = await this.execution.advance(rootPath, projectId, intent, proposal, superseded);
+            pending ||= !settled;
+            if (before !== JSON.stringify(intake.executions())) await this.changed();
           }
           continue;
         }
         if (superseded) continue;
         candidate ??= intent;
       }
-      if (!candidate || coordinatorBusy) return;
+      if (!candidate || coordinatorBusy) return pending;
       const intent = candidate;
       const input: DesktopRuntimeSendInput = { correlationId: intent.id, messageId: intent.id, rootPath, projectId,
         targetAgentId: P3_COORDINATOR_ID, threadId: null, threadTitle: 'Orquesta coordinator', attachments: [], selectedContextIds: [],
@@ -181,7 +188,7 @@ export class CoordinatorPlanning {
         await this.contexts.prepareProject(rootPath, projectId);
         try { input.threadId = (await this.sessions.resolveActiveSession(rootPath, projectId, P3_COORDINATOR_ID)).threadId; }
         catch (error) { if (!(error instanceof SessionBindingResolutionError) || error.code !== 'SESSION_BINDING_ACTIVE_OWNER_MISSING') throw error; }
-        if (input.threadId && await this.runtime.isThreadBusy?.(input.threadId)) return;
+        if (input.threadId && await this.runtime.isThreadBusy?.(input.threadId)) return true;
         await this.runtime.sendMessage(input);
       }
       catch (error) {
@@ -196,7 +203,7 @@ export class CoordinatorPlanning {
         console.error('Coordinator planning dispatch did not complete', error);
       }
       await this.changed();
-      if (!terminal(await this.ledger.read({ rootPath, messageId: intent.id }))) return;
+      if (!terminal(await this.ledger.read({ rootPath, messageId: intent.id }))) return true;
       }
     } finally { this.pumping.delete(projectId); }
   }

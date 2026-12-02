@@ -49,6 +49,32 @@ export interface OrchestrationConversationItem {
   turnId: string | null;
   work?: SpecialistExecutionView;
   review?: SpecialistExecutionFacts['review'];
+  requestRevision?: number;
+  outputs?: AssignmentOutput[];
+}
+
+export interface AssignmentArtifactRef {
+  executionId: string;
+  attempt: number;
+  path: string;
+}
+
+export const MAX_ASSIGNMENT_ARTIFACT_PREVIEW_BYTES = 256 * 1024;
+
+export interface AssignmentArtifactPreview {
+  path: string;
+  text: string;
+}
+
+export interface AssignmentOutput {
+  executionId: string;
+  attempt: number;
+  title: string;
+  agentId: string;
+  agentLabel: string;
+  accepted: boolean;
+  artifacts: NonNullable<SpecialistExecutionFacts['result']>['artifacts'];
+  checks: string[];
 }
 
 export interface SpecialistExecutionView extends SpecialistExecutionFacts {

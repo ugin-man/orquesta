@@ -2610,6 +2610,14 @@ export class ApplicationStore {
     return result;
   }
 
+  async readAssignmentArtifact(artifact: AssignmentArtifactRef): Promise<AssignmentArtifactPreview> {
+    const guard = this.#readGuard();
+    if (!guard || !this.#client.readAssignmentArtifact) throw new Error('The artifact preview is unavailable.');
+    const result = await this.#client.readAssignmentArtifact(guard.authority, artifact);
+    if (!this.#guardCurrent(guard)) throw new Error('対象プロジェクトが切り替わりました。');
+    return result;
+  }
+
   async assistantRequests(update?: AssistantRequestUpdate): Promise<AssistantRequestItem[]> {
     const guard = update ? this.#guard() : this.#readGuard();
     if (!guard || !this.#client.assistantRequests) throw new Error('依頼を開ける状態ではありません。');
@@ -3429,4 +3437,4 @@ export class ApplicationStore {
     });
   }
 }
-import type { AssistantContextAction, AssistantContextView, AssistantRequestItem, AssistantRequestUpdate } from '../domain/models';
+import type { AssistantContextAction, AssistantContextView, AssignmentArtifactRef, AssignmentArtifactPreview, AssistantRequestItem, AssistantRequestUpdate } from '../domain/models';

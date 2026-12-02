@@ -1,5 +1,5 @@
 import type {
-  AssistantContextAction, AssistantContextView, AssistantRequestItem, AssistantRequestUpdate, AssignmentPlanningStart,
+  AssistantContextAction, AssistantContextView, AssignmentArtifactRef, AssignmentArtifactPreview, AssistantRequestItem, AssistantRequestUpdate, AssignmentPlanningStart,
   ComposerAttachment,
   ConversationActivityCursor,
   ConversationCursor,
@@ -671,6 +671,14 @@ export class TauriDesktopClient implements DesktopClient {
       || typeof result.instructions.text !== 'string' || !Array.isArray(result.sources)
       || !['not_started', 'applied', 'next_turn', 'missing'].includes(String(result.applicationState))) throw new Error('Assistant context response is invalid.');
     return result as unknown as AssistantContextView;
+  }
+
+  async readAssignmentArtifact(authority: RuntimeAuthority, artifact: AssignmentArtifactRef): Promise<AssignmentArtifactPreview> {
+    const result = await this.#runtimeCall(authority, 'assistant.artifact.read', { projectId: authority.projectId, artifact });
+    if (!isRecord(result) || result.path !== artifact.path || typeof result.text !== 'string') {
+      throw new Error('Assignment artifact response is invalid.');
+    }
+    return { path: artifact.path, text: result.text };
   }
 
   async assistantRequests(authority: RuntimeAuthority, update?: AssistantRequestUpdate): Promise<AssistantRequestItem[]> {

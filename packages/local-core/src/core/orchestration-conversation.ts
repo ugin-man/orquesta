@@ -1,4 +1,4 @@
-import type { AssistantRequestItem, OrchestrationConversationItem, SpecialistExecutionView } from '../contracts/p3-assistant';
+import type { AssignmentOutput, AssistantRequestItem, OrchestrationConversationItem, SpecialistExecutionView } from '../contracts/p3-assistant';
 import type { Intake } from './assistant-request-intake';
 import type { MessageDeliveryRecord } from './message-ledger-v2';
 import { executionAttempts, executionWorkId } from './specialist-execution';
@@ -17,6 +17,7 @@ export async function orchestrationConversation(request: AssistantRequestItem, s
     const siblings = executions.intents.filter(item => item.intentId === intent.id);
     const proposal = planning.proposals[intent.id];
     const endTimes: string[] = [];
+    const outputs = new Map<string, AssignmentOutput>();
     for (const execution of siblings) {
       const work = await executionView(intent.id, execution.id);
       if (!work) continue;
@@ -40,21 +41,31 @@ export async function orchestrationConversation(request: AssistantRequestItem, s
       const end = times.cancelled ?? times.failure ?? attempts.at(-1)?.factTimes.review;
       if (!end || !['completed', 'needs_revision', 'failed', 'cancelled'].includes(work.state)) continue;
       endTimes.push(end);
-      if (execution.stepId) continue;
+      const output = work.result && work.registered ? {
+        executionId: execution.id, attempt: work.attempt ?? 0, title,
+        agentId: work.registered.agentId, agentLabel: work.registered.title,
+        accepted: work.state === 'completed', artifacts: work.result.artifacts, checks: work.result.checks,
+      } : null;
+      if (execution.stepId) {
+        if (output) outputs.set(execution.stepId, output);
+        continue;
+      }
       const reviewed = work.review && !work.failure && !work.cancelled;
       const delivery = await deliveryFor(`${executionWorkId(execution.id, work.attempt ?? 0)}-review`);
       messages.push({ id: `result:${execution.id}`, targetAgentId: 'p3-assistant', senderAgentId: reviewed ? 'p3-coordinator' : 'system',
         senderLabel: reviewed ? 'Coordinator' : 'Orquesta', kind: 'result', createdAt: end, title: intent.request.title,
+        requestRevision: intent.request.revision, outputs: output ? [output] : [],
         text: work.cancelled?.reason ?? work.failure?.error ?? work.review?.summary ?? '', threadId: delivery?.thread_id ?? null, turnId: delivery?.turn_id ?? null, work });
     }
     if (!endTimes.length || !siblings.some(item => item.stepId)) continue;
     const group = await executionView(intent.id);
     if (!group?.stepProgress || !['completed', 'needs_revision', 'failed', 'cancelled'].includes(group.state)) continue;
-    const reviewed = group.state === 'completed';
+    const reviewed = group.state === 'completed' || group.state === 'needs_revision';
     const text = group.stepProgress.steps.filter(step => step.result).map(step => `${step.taskTitle} — ${step.result}`).join('\n');
     messages.push({ id: `result:${intent.id}`, targetAgentId: 'p3-assistant', senderAgentId: reviewed ? 'p3-coordinator' : 'system',
       senderLabel: reviewed ? 'Coordinator' : 'Orquesta', kind: 'result', createdAt: endTimes.sort().at(-1)!, title: intent.request.title,
-      text, threadId: null, turnId: null, work: group });
+      text, threadId: null, turnId: null, work: group, requestRevision: intent.request.revision,
+      outputs: (proposal?.steps ?? []).flatMap(step => outputs.get(step.id) ?? []) });
   }
   return messages;
 }

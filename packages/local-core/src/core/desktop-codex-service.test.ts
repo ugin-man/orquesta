@@ -236,6 +236,21 @@ test('assistant policy preserves the Native intent fingerprint and updates instr
 });
 
 describe('DesktopCodexService', () => {
+
+  test('checks persisted specialist thread status even before it has a recorded turn', async () => {
+    const { adapter } = createAdapterDouble();
+    const service = new DesktopCodexService({ adapter });
+    const id = 'idle-specialist';
+    const read = vi.mocked(adapter.readThread);
+    read.mockResolvedValueOnce({ ok: true, thread: { id, status: { type: 'idle' } } });
+    read.mockResolvedValueOnce({ ok: true, thread: { id, status: { type: 'active' } } });
+    read.mockResolvedValueOnce({ ok: true, thread: { id: 'other', status: { type: 'idle' } } });
+    await expect(service.isThreadBusy(id)).resolves.toBe(false);
+    await expect(service.isThreadBusy(id)).resolves.toBe(true);
+    await expect(service.isThreadBusy(id)).resolves.toBe(true);
+    expect(read).toHaveBeenCalledWith(expect.objectContaining({ threadId: id, includeTurns: false }));
+  });
+
   test('forwards connection observations before queued thread work without admitting a thread', async () => {
     const double = createAdapterDouble();
     const service = new DesktopCodexService({ adapter: double.adapter });

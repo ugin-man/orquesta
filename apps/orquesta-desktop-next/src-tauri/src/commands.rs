@@ -1068,6 +1068,7 @@ fn core_method_requires_selected_root(method: &str) -> bool {
             | "assistant.initialize"
             | "assistant.context.read"
             | "assistant.context.save"
+            | "assistant.artifact.read"
             | "assistant.requests.read"
             | "assistant.requests.update"
             | "assistant.planning.start"

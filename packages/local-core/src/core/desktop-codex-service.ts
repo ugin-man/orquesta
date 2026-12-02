@@ -1717,8 +1717,17 @@ export class DesktopCodexService {
   }
 
   async isThreadBusy(threadId: string): Promise<boolean> {
-    const status = await this.readInspectionThread({ correlationId: `busy:${randomUUID()}`, threadId }).catch(() => null);
-    return !status || status.status === 'in_progress' || status.status === 'unknown';
+    try {
+      const adapter = await this.adapter();
+      const result = requireSuccessfulResult(await adapter.readThread({
+        correlationId: `busy:${randomUUID()}`, threadId, includeTurns: false
+      }), 'readThread');
+      const thread = record(result.thread);
+      const status = nonEmptyString(thread?.status) ?? nonEmptyString(record(thread?.status)?.type);
+      return thread?.id !== threadId || (status !== 'idle' && status !== 'notLoaded');
+    } catch {
+      return true;
+    }
   }
 
   async readInspectionThread(input: { correlationId: string; threadId: string }): Promise<{

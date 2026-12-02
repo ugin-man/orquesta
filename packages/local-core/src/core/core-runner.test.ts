@@ -12,14 +12,15 @@ import {
   runDesktopCore,
   type DesktopCoreTransport
 } from './core-runner';
-import type { DesktopCodexService } from './desktop-codex-service';
+import { dispatchActionFingerprintForSend, type DesktopRuntimeSendInput, type DesktopCodexService } from './desktop-codex-service';
 import { establishRuntimeBinding, readRuntimeBinding, readRuntimeBindingEvidence } from './runtime-binding-store';
 import { MessageLedger, migrateLegacyMessageLedger } from './message-ledger-v2';
 import { ProjectBootstrapPlacementService } from './project-bootstrap-placement-service';
 import { ProjectWriterLease } from './project-writer-lease';
 import { InspectionRunController } from './inspection-run-controller';
 import { WorkflowRunController } from './workflow-run-controller';
-import type { RuntimeApprovalRequest } from './protocol';
+import type { RuntimeApprovalRequest, RuntimeNotification } from './protocol';
+import type { AssistantRequestItem, OrchestrationConversationItem } from '../contracts/p3-assistant';
 import { SessionBindingStore } from './session-binding-store';
 import { RepositoryRuntime } from './repository-runtime';
 
@@ -505,6 +506,168 @@ describe('project message delivery storage activation', () => {
       await vi.waitFor(() => expect(runtime.shutdown).toHaveBeenCalled());
     }
   });
+
+  test('resumes a dependent assignment while keeping discussion open and reads the exact reported files', async () => {
+    const root = await runtimeProject(), projectId = 'project-1';
+    vi.stubEnv('ORQUESTA_NEXT_RUNTIME_DIST', PRODUCT_ROOT);
+    const ledger = new MessageLedger();
+    type Turn = { input: DesktopRuntimeSendInput; threadId: string; status: string; reply: string };
+    const turns = new Map<string, Turn>();
+    const artifactPaths = ['notes.txt', 'summary.txt'];
+    let inbound!: (message: unknown) => void, notify!: (event: RuntimeNotification) => void;
+    let events: Array<Record<string, unknown>> = [], requestCount = 0;
+    let failReviewRead = true;
+    const agent = (id: string) => ({
+      id, title: id, specialty: id, existingAgentId: null, model: null, effort: null, contextRefs: [], requiredSkills: [], requiredTools: [],
+    });
+    const proposal = { summary: 'Collect notes and prepare a summary', acceptanceCriteria: ['Both files exist'], openQuestions: [],
+      specialists: [agent('Research'), agent('Writing')],
+      steps: [
+        { id: 'notes', title: 'Collect notes', description: 'Write notes.txt', specialistId: 'Research', dependsOn: [] },
+        { id: 'summary', title: 'Summarize', description: 'Read notes.txt and write summary.txt', specialistId: 'Writing', dependsOn: ['notes'] },
+      ] };
+    const runtime = {
+      subscribe: vi.fn((listener: typeof notify) => { notify = listener; }),
+      subscribeApprovals: vi.fn(), subscribeApprovalExpirations: vi.fn(), selectAttachmentAuthority: vi.fn(),
+      clearAttachmentAuthority: vi.fn(), shutdown: vi.fn(), listProjectThreads: vi.fn(async () => []),
+      migrateMessageDeliveryStorage: vi.fn(migrateLegacyMessageLedger),
+      getRuntimeInfo: vi.fn(async () => ({ models: [{ id: 'fixture-model', supportedReasoningEfforts: [] }] })),
+      getRoleCapabilities: vi.fn(async () => ({ skills: [], tools: [] })),
+      readTurnStatus: vi.fn(async (_threadId: string, turnId: string) => turns.get(turnId)?.status ?? 'completed'),
+      isThreadBusy: vi.fn(async (threadId: string) => Array.from(turns.values()).some(turn => turn.threadId === threadId && turn.status === 'inProgress')),
+      listConversation: vi.fn(async ({ targetAgentId, threadId, cursor }: { targetAgentId: string; threadId: string; cursor?: string | null }) => {
+        const reviews = [...turns].filter(([, turn]) => turn.threadId === threadId && turn.reply);
+        const message = (turnId: string, text: string) => ({ id: `item-${turnId}`, role: 'agent', targetAgentId, text, turnId });
+        if (!reviews.length) return { items: [message(`turn-${targetAgentId}`, `<orquesta_foundation_receipt version="1" agent_id="${targetAgentId}" status="accepted" />`)], nextCursor: null };
+        if (failReviewRead) throw new Error('Disconnected during review readback');
+        return cursor ? { items: reviews.map(([id, turn]) => message(id, turn.reply)), nextCursor: null }
+          : { items: [message('later-direct-chat', 'A later unrelated answer')], nextCursor: 'older' };
+      }),
+      sendMessage: vi.fn(async (input: DesktopRuntimeSendInput) => {
+        const threadId = input.threadId ?? `thread-${input.targetAgentId}`;
+        if (!input.prepareConversation) return { threadId, turnId: `turn-${input.targetAgentId}` }; // Foundation.
+        const turnId = `turn-${input.correlationId}`;
+        const actionFingerprint = await dispatchActionFingerprintForSend(input);
+        const delivery = { rootPath: root, projectId, messageId: input.messageId!, correlationId: input.correlationId,
+          targetAgentId: input.targetAgentId, actionFingerprint };
+        await ledger.record({ ...delivery, threadId: null, turnId: null, state: 'queued' });
+        await ledger.record({ ...delivery, threadId, turnId: null, state: 'thread_ready' });
+        await input.onThreadReady?.(threadId);
+        const prepared = await input.prepareConversation(actionFingerprint);
+        await ledger.record({ ...delivery, threadId, turnId: null, state: 'turn_starting' });
+        await ledger.record({ ...delivery, threadId, turnId, state: 'turn_started' });
+        const turn = { input, threadId, status: 'completed', reply: '' };
+        turns.set(turnId, turn);
+        const tools = prepared.bindTools({ threadId, turnId } as never);
+        const call = async (tool: string, args: unknown) => {
+          const { response } = await tools.handle({ tool, arguments: args } as never);
+          expect(response.success, JSON.stringify(response)).toBe(true);
+        };
+        if (input.correlationId === 'entrust') {
+          await call('orquesta_request_update', { operationId: 'entrust-once', requestId: null, expectedRevision: 0,
+            status: 'confirmed', title: 'Project brief', scope: 'Write both files', decisions: '', openQuestions: '', targetFlow: 'coordinator:work',
+            executionMode: 'execute', authorizationQuote: input.text });
+        } else if (input.correlationId.startsWith('PLAN-')) {
+          await call('orquesta_assignment_propose', proposal);
+        } else if (input.correlationId.endsWith('-review')) {
+          turn.reply = JSON.stringify({ accepted: true, summary: 'Verified the submission', revisionInstructions: null });
+          turn.status = 'inProgress';
+        } else if (input.correlationId.startsWith('EXEC-')) {
+          const researching = prepared.instructions.includes('Collect notes');
+          const file = artifactPaths[researching ? 0 : 1];
+          if (!researching) expect(await readFile(path.join(root, 'notes.txt'), 'utf8')).toBe('Result for notes.txt');
+          await writeFile(path.join(root, file), `Result for ${file}`);
+          await call('orquesta_specialist_result', { summary: `Submitted ${file}`, outcome: 'completed', artifacts: [file], checks: ['Read back the file'] });
+          turn.status = 'inProgress';
+        }
+        await tools.expire('fixture');
+        return { threadId, turnId };
+      }),
+    };
+    const startCore = () => {
+      events = [];
+      runDesktopCore(runtime as unknown as DesktopCodexService, {
+        postMessage: event => events.push(event as unknown as Record<string, unknown>),
+        onMessage: listener => { inbound = listener; }, exit: vi.fn(),
+      });
+    };
+    const request = async (type: string, fields: Record<string, unknown> = {}, correlationId = `call-${++requestCount}`) => {
+      inbound({ type, correlationId, ...fields });
+      await vi.waitFor(() => expect(events.some(event => event.correlationId === correlationId)).toBe(true), { timeout: 5000 });
+      return events.find(event => event.correlationId === correlationId)!;
+    };
+    const project = { projectId, rootPath: root };
+    const activate = async () => {
+      await request('repository.select', { ...project, attachmentSealedRoot: path.join(root, 'attachments') });
+      expect((await request('project.bootstrap')).result).toMatchObject({ status: 'ready' });
+    };
+    const readRequests = async () => (await request('assistant.requests.read', project)).requests as AssistantRequestItem[];
+    const sendHuman = (id: string, targetAgentId: string) => request('runtime.send', {
+      ...project, threadId: null, targetAgentId, text: 'Please carry out these two steps', attachments: [],
+      messageId: id, actionFingerprint: 'a'.repeat(64), selectedContextIds: [],
+    }, id);
+    const reconnect = () => notify({ kind: 'provider_connection', state: 'connected', providerConnectionId: 'fixture-reconnect' });
+    const finishPending = async (phase: 'work' | 'review') => {
+      let pending: Turn | undefined;
+      await vi.waitFor(() => {
+        const turn = [...turns.values()].find(candidate => candidate.status === 'inProgress'
+          && candidate.input.correlationId.startsWith('EXEC-') && candidate.input.correlationId.endsWith('-review') === (phase === 'review'));
+        expect(turn).toBeDefined();
+        pending = turn!;
+      }, { timeout: 6000 });
+      pending!.status = 'completed';
+    };
+    const stop = async () => {
+      const calls = runtime.shutdown.mock.calls.length;
+      inbound({ type: 'core.shutdown' });
+      await vi.waitFor(() => expect(runtime.shutdown).toHaveBeenCalledTimes(calls + 1));
+      await vi.waitFor(() => expect(events.some(event => event.type === 'core.stopped')).toBe(true));
+    };
+    startCore();
+    try {
+      expect((await request('repository.select', { ...project, attachmentSealedRoot: path.join(root, 'attachments') })).type).toBe('repository.snapshot.result');
+      expect((await request('project.bootstrap')).result).toMatchObject({ status: 'ready' });
+      expect((await sendHuman('entrust', 'p3-assistant')).type).toBe('runtime.dispatch.accepted');
+      await vi.waitFor(() => expect([...turns.values()].some(turn =>
+        turn.status === 'inProgress' && turn.input.targetAgentId.startsWith('p3-specialist'))).toBe(true), { timeout: 8000 });
+      expect((await sendHuman('continue-discussion', 'p3-assistant')).type).toBe('runtime.dispatch.accepted');
+      await expect(access(path.join(root, 'summary.txt'))).rejects.toThrow();
+      await finishPending('work');
+      reconnect();
+      await finishPending('review');
+      reconnect();
+      await vi.waitFor(() => expect(runtime.listConversation.mock.calls.some(([read]) => read.targetAgentId === 'p3-coordinator')).toBe(true));
+      await stop();
+      failReviewRead = false;
+      startCore();
+      await activate();
+      await finishPending('work');
+      reconnect();
+      await finishPending('review');
+      reconnect();
+      let output: NonNullable<OrchestrationConversationItem['outputs']> = [];
+      await vi.waitFor(async () => {
+        const [item] = await readRequests();
+        expect(item.execution?.state).toBe('completed');
+        const results = item.conversation?.filter(entry => entry.kind === 'result');
+        expect(results).toHaveLength(1);
+        expect(results?.[0]).toMatchObject({ targetAgentId: 'p3-assistant', title: 'Project brief', requestRevision: 1 });
+        output = results?.[0].outputs ?? [];
+        expect(output.map(entry => [entry.title, entry.agentLabel, entry.artifacts[0]?.path])).toEqual([
+          ['Collect notes', 'Research', 'notes.txt'], ['Summarize', 'Writing', 'summary.txt'],
+        ]);
+      }, { timeout: 8000 });
+      expect(runtime.sendMessage.mock.calls.filter(([input]) => input.correlationId.startsWith('EXEC-'))).toHaveLength(4);
+      expect((await sendHuman('talk-to-writer', output[1].agentId)).type).toBe('runtime.dispatch.accepted');
+      const artifact = { executionId: output[1].executionId, attempt: output[1].attempt, path: 'summary.txt' };
+      expect((await request('assistant.artifact.read', { ...project, artifact })).artifact).toEqual({ path: 'summary.txt', text: 'Result for summary.txt' });
+      expect((await request('assistant.artifact.read', { ...project, artifact: { ...artifact, path: 'notes.txt' } })).type).toBe('runtime.request.failed');
+      await writeFile(path.join(root, 'summary.txt'), 'Changed later');
+      expect((await request('assistant.artifact.read', { ...project, artifact })).reason).toMatch(/changed since submission/i);
+    } finally {
+      await stop();
+    }
+  }, 30000);
 
   test('migrates a normal legacy ledger idempotently and leaves it immediately writable', async () => {
     const root = await runtimeProject();

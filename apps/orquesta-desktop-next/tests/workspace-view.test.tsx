@@ -29,6 +29,45 @@ test('opens at the assistant without a creation button and separates it from wor
   expect(container.querySelector('.assistant-entry')).toBeNull();
 });
 
+test('shows an assignment result in the assistant chat and opens the attributed artifact without leaving it', async () => {
+  const client = new PreviewDesktopClient({ assistantFirst: true });
+  const agentId = 'p3-specialist-123456abcdef-1';
+  const specialist = { ...previewSnapshot.agents[0], id: agentId, displayName: 'Writer' };
+  const readSnapshot = client.readSnapshot.bind(client);
+  vi.spyOn(client, 'readSnapshot').mockImplementation(async (...args) => {
+    const snapshot = await readSnapshot(...args);
+    return { ...snapshot, agents: [...snapshot.agents, specialist] };
+  });
+  const executionId = 'EXEC-123456abcdef123456abcdef';
+  const open = vi.fn().mockResolvedValue({ path: 'summary.txt', text: 'The actual file contents' });
+  Object.assign(client, { readAssignmentArtifact: open });
+  vi.spyOn(client, 'assistantRequests').mockResolvedValue([{
+    id: 'REQ-brief', revision: 2, title: 'Project brief', scope: '', decisions: '', openQuestions: '', targetFlow: '',
+    status: 'confirmed', sourceMessageId: 'request-chat', authorizationQuote: null, updatedAt: '', executionState: 'completed',
+    conversation: [{ id: 'result:brief', targetAgentId: 'p3-assistant', senderAgentId: 'p3-coordinator', senderLabel: 'Coordinator',
+      kind: 'result', title: 'Project brief', text: 'The brief is ready.', createdAt: '2026-09-06T02:00:00Z',
+      threadId: null, turnId: null, requestRevision: 2,
+      outputs: [{ executionId, attempt: 1, title: 'Write the summary', agentId, agentLabel: 'Writer', accepted: true,
+        artifacts: [{ path: 'summary.txt', bytes: 24, sha256: 'a'.repeat(64) }], checks: ['Read back the text'] }],
+    }],
+  }]);
+  const user = userEvent.setup();
+  render(<App client={client} />);
+  expect(await screen.findByText('The brief is ready.')).toBeInTheDocument();
+  const result = screen.getByRole('article', { name: 'Coordinator message' });
+  expect(within(result).getByText(/Revision 2/)).toBeInTheDocument();
+  await user.click(within(result).getByText('Artifacts and checks'));
+  expect(within(result).getByText('Write the summary')).toBeInTheDocument();
+  await user.click(within(result).getByRole('button', { name: 'Open summary.txt' }));
+  expect(await within(result).findByText('The actual file contents')).toBeInTheDocument();
+  expect(open).toHaveBeenCalledOnce();
+  expect(open.mock.calls[0]?.[1]).toEqual({ executionId, attempt: 1, path: 'summary.txt' });
+  expect(screen.getByLabelText('Instruction to agent')).toBeInTheDocument();
+  await user.click(within(result).getByRole('button', { name: 'Talk to Writer' }));
+  expect(await screen.findByText('Specialist', { selector: '.assistant-controls > span' })).toBeInTheDocument();
+  expect(screen.getByLabelText('Instruction to agent')).toBeInTheDocument();
+});
+
 test('renders the supplied Orquesta symbol in the workspace brand', async () => {
   render(<App client={new PreviewDesktopClient()} />);
   const brand = await screen.findByText('ORQUESTA');

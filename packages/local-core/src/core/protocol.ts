@@ -1,8 +1,8 @@
 import type { ConversationPage, RuntimeInfoUi } from '../contracts/bridge';
 import { type AttentionUiItem, type InspectionKind, type InspectionTargetUi, type OrquestaUiSnapshot } from '../contracts/orquesta-ui';
 import type { WorkflowCatalog, WorkflowCheck } from './workflow-store';
-import type { AssistantContextView, AssistantRequestItem, AssistantRequestUpdate, ConversationRoleId, AssignmentPlanningStart } from '../contracts/p3-assistant';
-import { isP3Specialist } from '../contracts/p3-assistant';
+import type { AssistantContextView, AssistantRequestItem, AssistantRequestUpdate, ConversationRoleId, AssignmentPlanningStart, AssignmentArtifactRef, AssignmentArtifactPreview } from '../contracts/p3-assistant';
+import { isP3Specialist, MAX_ASSIGNMENT_ARTIFACT_PREVIEW_BYTES } from '../contracts/p3-assistant';
 import business from '@orquesta/business-orchestrator';
 import {
   ATTACHMENTS_PER_DISPATCH,
@@ -253,6 +253,7 @@ export interface WorkflowResultReadRequest {
 export type AssistantCoreRequest = { correlationId: string; projectId: string; rootPath: string } & (
   | { type: 'assistant.context.read' | 'assistant.initialize'; targetAgentId?: ConversationRoleId }
   | { type: 'assistant.requests.read' }
+  | { type: 'assistant.artifact.read'; artifact: AssignmentArtifactRef }
   | { type: 'assistant.context.save'; targetAgentId?: ConversationRoleId; text: string; expectedRevision: string | null }
   | { type: 'assistant.requests.update'; update: AssistantRequestUpdate }
   | { type: 'assistant.planning.start'; input: AssignmentPlanningStart }
@@ -289,6 +290,7 @@ export type CoreRequest =
 
 export type CoreEvent =
   | { type: 'assistant.context.result'; correlationId: string; context: AssistantContextView }
+  | { type: 'assistant.artifact.result'; correlationId: string; artifact: AssignmentArtifactPreview }
   | { type: 'assistant.requests.result'; correlationId: string; requests: AssistantRequestItem[] }
   | { type: 'core.ready'; version: 1 }
   | { type: 'runtime.dispatch.accepted'; correlationId: string; threadId: string; turnId: string; modelEvidence: RuntimeModelEvidence }
@@ -619,6 +621,13 @@ export function isCoreRequest(value: unknown): value is CoreRequest {
     if (!isCorrelationId(value.correlationId) || !isSafeId(value.projectId) || !isBoundedText(value.rootPath, 32_768)) return false;
     const base = ['type', 'correlationId', 'projectId', 'rootPath'];
     if ('targetAgentId' in value && (typeof value.targetAgentId !== 'string' || (!['p3-assistant', 'p3-coordinator'].includes(value.targetAgentId) && !isP3Specialist(value.targetAgentId)))) return false;
+    if (value.type === 'assistant.artifact.read' && hasOnlyKeys(value, [...base, 'artifact']) && isRecord(value.artifact)) {
+      const ref = value.artifact;
+      return hasOnlyKeys(ref, ['executionId', 'attempt', 'path'])
+        && typeof ref.executionId === 'string' && /^EXEC-[a-f0-9]{24}$/u.test(ref.executionId)
+        && Number.isSafeInteger(ref.attempt) && (ref.attempt as number) >= 0
+        && isBoundedText(ref.path, 2048) && !ref.path.includes('\0');
+    }
     if (value.type === 'assistant.requests.read') return hasOnlyKeys(value, base);
     if (['assistant.initialize', 'assistant.context.read'].includes(value.type)) return hasOnlyKeys(value, [...base, 'targetAgentId']);
     if (value.type === 'assistant.context.save') return hasOnlyKeys(value, [...base, 'targetAgentId', 'text', 'expectedRevision'])
@@ -769,6 +778,9 @@ export function isCoreRequest(value: unknown): value is CoreRequest {
 export function isCoreEvent(value: unknown): value is CoreEvent {
   if (!isRecord(value)) return false;
   if (value.type === 'assistant.context.result') return isCorrelationId(value.correlationId) && isRecord(value.context);
+  if (value.type === 'assistant.artifact.result') return isCorrelationId(value.correlationId) && isRecord(value.artifact)
+    && isBoundedText(value.artifact.path, 2048) && typeof value.artifact.text === 'string'
+    && Buffer.byteLength(value.artifact.text, 'utf8') <= MAX_ASSIGNMENT_ARTIFACT_PREVIEW_BYTES;
   if (value.type === 'assistant.requests.result') return isCorrelationId(value.correlationId) && Array.isArray(value.requests);
   if (value.type === 'core.ready') return value.version === 1;
   if (value.type === 'runtime.dispatch.accepted') {

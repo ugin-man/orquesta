@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "methods": {
+    "assistant.artifact.read": { "responseType": "assistant.artifact.result", "rendererExposed": true, "mutationKind": "read_only", "projectRequirement": "activated", "attachmentsAllowed": false, "recoveryStrategy": "none", "defaultTimeoutMs": 30000 },
     "assistant.planning.start": { "responseType": "assistant.requests.result", "rendererExposed": true, "mutationKind": "inspection", "projectRequirement": "activated", "attachmentsAllowed": false, "recoveryStrategy": "core_inspection_operation", "defaultTimeoutMs": 30000 },
     "assistant.initialize": { "responseType": "assistant.context.result", "rendererExposed": true, "mutationKind": "inspection", "projectRequirement": "activated", "attachmentsAllowed": false, "recoveryStrategy": "core_inspection_operation", "defaultTimeoutMs": 30000 },
     "assistant.context.read": { "responseType": "assistant.context.result", "rendererExposed": true, "mutationKind": "read_only", "projectRequirement": "activated", "attachmentsAllowed": false, "recoveryStrategy": "none", "defaultTimeoutMs": 30000 },

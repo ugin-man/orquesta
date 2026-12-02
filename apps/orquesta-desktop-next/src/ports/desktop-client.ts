@@ -1,5 +1,5 @@
 import type {
-  AssistantContextAction, AssistantContextView, AssistantRequestItem, AssistantRequestUpdate, AssignmentPlanningStart,
+  AssistantContextAction, AssistantContextView, AssignmentArtifactRef, AssignmentArtifactPreview, AssistantRequestItem, AssistantRequestUpdate, AssignmentPlanningStart,
   ComposerAttachment,
   ComposerAccessMode,
   ComposerRuntimeOptions,
@@ -105,6 +105,7 @@ export interface DesktopClient {
   readComposerRuntimeOptions(renderer: RendererAuthority): Promise<ComposerRuntimeOptions>;
   bootstrapProject(authority: RuntimeAuthority): Promise<ProjectBootstrapResult>;
   assistantContext?(authority: RuntimeAuthority, input: AssistantContextAction): Promise<AssistantContextView>;
+  readAssignmentArtifact?(authority: RuntimeAuthority, artifact: AssignmentArtifactRef): Promise<AssignmentArtifactPreview>;
   assistantRequests?(authority: RuntimeAuthority, update?: AssistantRequestUpdate): Promise<AssistantRequestItem[]>;
   startAssignmentPlanning?(authority: RuntimeAuthority, input: AssignmentPlanningStart): Promise<AssistantRequestItem[]>;
   readBusinessWorkOrders(

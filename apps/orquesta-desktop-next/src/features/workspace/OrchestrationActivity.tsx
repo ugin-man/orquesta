@@ -7,7 +7,8 @@ import { requestInFlight } from './AssignmentPlan';
 export function useOrchestrationRequests(state: ApplicationState, store: ApplicationStore, active = true) {
   const projectId = state.runtimeAuthority?.projectId;
   const enabled = Boolean(active && projectId && state.snapshot?.agents.some(agent => agent.id === 'p3-assistant'));
-  const phase = Object.entries(state.executions).map(([id, execution]) => `${id}:${execution.phase}`).join('|');
+  const phase = Object.entries(state.executions).map(([id, execution]) => `${id}:${execution.turnId}:${execution.phase}`).join('|');
+  const snapshot = state.snapshot;
   const [data, setData] = useState<{ projectId?: string; items: AssistantRequestItem[]; error: string | null }>({ items: [], error: null });
   useEffect(() => {
     if (!enabled) return;
@@ -18,11 +19,15 @@ export function useOrchestrationRequests(state: ApplicationState, store: Applica
         if (!current) return;
         setData({ projectId, items, error: null });
         if (items.some(requestInFlight)) timer = setTimeout(() => void refresh(), 2000);
-      } catch (error) { if (current) setData(value => ({ projectId, items: value.projectId === projectId ? value.items : [], error: String(error) })); }
+      } catch (error) {
+        if (!current) return;
+        setData(value => ({ projectId, items: value.projectId === projectId ? value.items : [], error: String(error) }));
+        timer = setTimeout(() => void refresh(), 5000);
+      }
     };
     void refresh();
     return () => { current = false; clearTimeout(timer); };
-  }, [projectId, enabled, phase, store]);
+  }, [projectId, enabled, phase, snapshot, store]);
   return enabled && data.projectId === projectId ? { ...data, loading: false } : { items: [], error: null, loading: enabled };
 }
 
@@ -32,7 +37,7 @@ export function mergeOrchestrationMessages(messages: ConversationMessage[], requ
   const projected = messages.map(message => {
     // Machine-readable review output is rendered as the coordinator's normal
     // reply, using the exact host-bound review turn, never by guessing at prose.
-    const reviewMessage = history.find(item => (item.review || item.work?.review) && item.threadId === message.threadId && item.turnId === message.turnId);
+    const reviewMessage = message.threadId && message.turnId ? history.find(item => (item.review || item.work?.review) && item.threadId === message.threadId && item.turnId === message.turnId) : undefined;
     const review = reviewMessage?.review ?? reviewMessage?.work?.review;
     if (agentId === 'p3-coordinator' && message.role === 'agent' && review) {
       try { const value = JSON.parse(message.text); if (value.summary === review.summary && value.accepted === review.accepted)

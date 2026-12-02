@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { realpath, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { PlacementTaskV3 } from '@orquesta/contracts';
-import { P3_COORDINATOR_ID, type AssignmentPlanningIntent, type AssignmentProposal, type SpecialistExecutionIntent,
+import { P3_COORDINATOR_ID, MAX_ASSIGNMENT_ARTIFACT_PREVIEW_BYTES, type AssignmentArtifactPreview, type AssignmentArtifactRef, type AssignmentPlanningIntent, type AssignmentProposal, type SpecialistExecutionIntent,
   type SpecialistExecutionFacts, type SpecialistExecutionView, type SpecialistResult, type SpecialistExecutionData } from '../contracts/p3-assistant';
 import type { DesktopCodexService, PreparedConversation } from './desktop-codex-service';
 import { MessageLedger, type MessageDeliveryRecord } from './message-ledger-v2';
@@ -41,33 +41,68 @@ const canRevise = (review: SpecialistExecutionFacts['review']) =>
 
 type Runtime = Pick<DesktopCodexService, 'sendMessage' | 'getRuntimeInfo' | 'getRoleCapabilities' | 'readTurnStatus' | 'listConversation' | 'interruptTurn'> & Partial<Pick<DesktopCodexService, 'isThreadBusy'>>;
 
-async function artifact(rootPath: string, relative: string) {
+async function artifact(rootPath: string, relative: string, preview?: Buffer[]) {
   if (!text(relative, 2048) || path.isAbsolute(relative)) throw new Error('Result paths must be project-relative.');
   const root = await realpath(rootPath), target = await realpath(path.resolve(root, relative));
   const confined = path.relative(root, target);
   if (!confined || confined.startsWith('..') || path.isAbsolute(confined)
     || ['.orquesta', '.git'].includes(confined.split(path.sep)[0].toLowerCase())) throw new Error('Result artifact is outside the project work area.');
-  const metadata = await stat(target);
-  if (!metadata.isFile()) throw new Error('Result artifact must be a file.');
-  const hash = createHash('sha256');
-  let bytes = 0;
-  for await (const chunk of createReadStream(target)) {
-    hash.update(chunk);
-    bytes += chunk.length;
+  // A submitted reference is canonical. If a component now points elsewhere,
+  // the current file no longer represents that submitted path.
+  if (preview && confined.split(path.sep).join('/') !== relative) throw new Error('The artifact path has changed.');
+  const handle = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const metadata = await handle.stat();
+    const openedPath = await lstat(target);
+    if (!metadata.isFile() || !openedPath.isFile() || openedPath.ino !== metadata.ino
+      || openedPath.dev !== metadata.dev || await realpath(target) !== target) {
+      throw new Error('Result artifact must be a stable file in the project.');
+    }
+    if (preview && metadata.size > MAX_ASSIGNMENT_ARTIFACT_PREVIEW_BYTES) throw new Error('The artifact is too large for a text preview.');
+    const hash = createHash('sha256');
+    let bytes = 0;
+    for await (const chunk of handle.createReadStream({ autoClose: false })) {
+      hash.update(chunk);
+      bytes += chunk.length;
+      if (preview) {
+        if (bytes > MAX_ASSIGNMENT_ARTIFACT_PREVIEW_BYTES) throw new Error('The artifact is too large for a text preview.');
+        preview.push(chunk);
+      }
+    }
+    const after = await handle.stat();
+    const onDisk = await lstat(target);
+    if (!onDisk.isFile() || onDisk.dev !== after.dev || onDisk.ino !== after.ino
+      || metadata.size !== after.size || metadata.mtimeMs !== after.mtimeMs
+      || metadata.ctimeMs !== after.ctimeMs || bytes !== after.size
+      || await realpath(target) !== target) {
+      throw new Error('Result artifact changed while it was being hashed.');
+    }
+    return { path: confined.split(path.sep).join('/'), sha256: hash.digest('hex'), bytes };
+  } finally {
+    await handle.close();
   }
-  const after = await stat(target);
-  // A digest is evidence for one stable file, not a mixture of a file that was
-  // replaced or changed while it was being read.
-  if (!after.isFile()
-    || metadata.dev !== after.dev
-    || metadata.ino !== after.ino
-    || metadata.size !== after.size
-    || metadata.mtimeMs !== after.mtimeMs
-    || metadata.ctimeMs !== after.ctimeMs
-    || bytes !== after.size) {
-    throw new Error('Result artifact changed while it was being hashed.');
+}
+
+/** Resolve a reported outcome by execution and attempt, even after the request is revised. */
+export async function readAssignmentArtifact(rootPath: string, projectId: string, ref: AssignmentArtifactRef): Promise<AssignmentArtifactPreview> {
+  const data = (await requestIntake(rootPath, projectId)).executions();
+  const execution = data.intents.find(item => item.id === ref.executionId);
+  const attempt = execution && executionAttempts(data, execution).find(item => item.number === ref.attempt);
+  const expected = attempt?.facts.result?.artifacts.find(item => item.path === ref.path);
+  if (!expected) throw new Error('The file is not a recorded artifact of this assignment.');
+  const chunks: Buffer[] = [];
+  let actual: Awaited<ReturnType<typeof artifact>>;
+  try { actual = await artifact(rootPath, expected.path, chunks); }
+  catch (error) {
+    if (error instanceof Error && 'code' in error) throw new Error('The recorded artifact is unavailable.');
+    throw error;
   }
-  return { path: confined.split(path.sep).join('/'), sha256: hash.digest('hex'), bytes };
+  if (actual.sha256 !== expected.sha256 || actual.bytes !== expected.bytes) throw new Error('The file has changed since submission.');
+  let content: string;
+  try { content = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)); }
+  catch { throw new Error('This artifact cannot be displayed as UTF-8 text.'); }
+  if (content.includes('\0')) throw new Error('This artifact cannot be displayed as UTF-8 text.');
+  return { path: expected.path, text: content };
 }
 
 type ProposalStep = AssignmentProposal['steps'][number];
@@ -264,32 +299,25 @@ export class SpecialistExecution {
       }, applied: (threadId, turnId) => this.coordinator.markApplied(rootPath, receipt, threadId, turnId) };
   }
 
-  private async recoverFinishedResult(work: MessageDeliveryRecord, agentId: string): Promise<SpecialistResult | null> {
-    if (work.state !== 'completed' || !work.thread_id || !work.turn_id) return null;
+  private async readFinalResponse(delivery: MessageDeliveryRecord) {
+    if (delivery.state !== 'completed' || !delivery.thread_id || !delivery.turn_id) return null;
     let cursor: string | null = null;
     const seen = new Set<string>();
     do {
       const page = await this.runtime.listConversation({
-        correlationId: `${work.correlation_id}-result-recovery`,
-        threadId: work.thread_id,
-        targetAgentId: agentId,
+        correlationId: `${delivery.correlation_id}-result-recovery`,
+        threadId: delivery.thread_id,
+        targetAgentId: delivery.target_agent_id,
         finalResponsesOnly: true,
         cursor,
         limit: 50
-      });
-      const response = page.items.filter(item => item.role === 'agent' && item.turnId === work.turn_id && item.text.trim()).at(-1);
-      if (response) {
-        const answer = response.text.trim();
-        return {
-          summary: answer.length > 6000 ? answer.slice(0, 2998) + '\n…\n' + answer.slice(-2998) : answer,
-          outcome: 'reported',
-          source: { threadId: work.thread_id, turnId: work.turn_id, itemId: response.id },
-          artifacts: [],
-          checks: []
-        };
-      }
+      }).catch(() => undefined);
+      if (!page) return undefined;
+      const response = page.items.filter(item => item.role === 'agent' && item.targetAgentId === delivery.target_agent_id
+        && item.turnId === delivery.turn_id && item.text.trim()).at(-1);
+      if (response) return response;
       cursor = page.nextCursor;
-      if (cursor && seen.has(cursor)) throw new Error('Specialist conversation pagination repeated a cursor.');
+      if (cursor && seen.has(cursor)) throw new Error('Result conversation pagination repeated a cursor.');
       if (cursor) seen.add(cursor);
     } while (cursor);
     return null;
@@ -338,7 +366,7 @@ export class SpecialistExecution {
     const data = intake.executions(), original = data.facts[execution.id] ?? {}, attempt = executionAttempts(data, execution).at(-1)!;
     const facts = { ...original, result: attempt.facts.result, review: attempt.facts.review };
     const workId = executionWorkId(execution.id, attempt.number), reviewId = `${workId}-review`;
-    if (superseded) return this.cancel(rootPath, projectId, execution, facts, attempt.number);
+    if (superseded && !facts.review?.accepted) return this.cancel(rootPath, projectId, execution, facts, attempt.number);
     if (facts.cancelled || facts.failure) return true;
     let awaitingWork = false;
     if (facts.registered) {
@@ -398,8 +426,15 @@ export class SpecialistExecution {
       if (work!.state === 'failed') throw new Error(work!.error_code ?? 'The specialist stopped before returning a result.');
       let result = facts.result;
       if (!result) {
-        result = await this.recoverFinishedResult(work!, registered.agentId) ?? undefined;
-        if (!result) throw new Error('The specialist ended without submitting a result. Files already produced have been kept.');
+        const response = await this.readFinalResponse(work!);
+        if (response === undefined) return false;
+        if (!response) throw new Error('The specialist ended without submitting a result. Files already produced have been kept.');
+        const answer = response.text.trim();
+        result = {
+          summary: answer.length > 6000 ? answer.slice(0, 2998) + '\n…\n' + answer.slice(-2998) : answer,
+          outcome: 'reported', source: { threadId: work!.thread_id!, turnId: work!.turn_id!, itemId: response.id },
+          artifacts: [], checks: []
+        };
         await this.current(rootPath, projectId, execution, attempt.number);
         intake.recordExecutionFact(execution.id, 'result', result, attempt.number);
       }
@@ -425,8 +460,8 @@ export class SpecialistExecution {
       }
       if (!done(review)) return false;
       if (review!.state === 'failed') throw new Error('The coordinator review did not finish.');
-      const page = await this.runtime.listConversation({ correlationId: `${reviewId}-read`, threadId: review!.thread_id!, targetAgentId: P3_COORDINATOR_ID, finalResponsesOnly: true, limit: 30 });
-      const response = page.items.filter(item => item.role === 'agent' && item.turnId === review!.turn_id).at(-1);
+      const response = await this.readFinalResponse(review!);
+      if (response === undefined) return false;
       if (!response) throw new Error('The coordinator review result is missing.');
       const decision = JSON.parse(response.text);
       const keys = decision && Object.keys(decision).sort().join(',');

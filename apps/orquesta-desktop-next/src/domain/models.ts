@@ -800,7 +800,7 @@ export function sameRendererAuthority(left: RendererAuthority | null, right: Ren
     && left.rendererSessionId === right.rendererSessionId
     && left.rendererGeneration === right.rendererGeneration);
 }
-export type { AssistantContextView, AssistantRequestItem, AssistantRequestUpdate, AssignmentPlanningStart, AssignmentProposal } from '../../../../packages/local-core/src/contracts/p3-assistant';
+export type { AssignmentArtifactPreview, AssignmentArtifactRef, AssistantContextView, AssistantRequestItem, AssistantRequestUpdate, AssignmentPlanningStart, AssignmentProposal } from '../../../../packages/local-core/src/contracts/p3-assistant';
 export { P3_ASSISTANT_ID, P3_COORDINATOR_ID, isP3Specialist } from '../../../../packages/local-core/src/contracts/p3-assistant';
 export type { ConversationRoleId } from '../../../../packages/local-core/src/contracts/p3-assistant';
 export type AssistantContextAction = { targetAgentId?: import('../../../../packages/local-core/src/contracts/p3-assistant').ConversationRoleId } & ({ action: 'read' | 'initialize' } | { action: 'save'; text: string; expectedRevision: string | null });

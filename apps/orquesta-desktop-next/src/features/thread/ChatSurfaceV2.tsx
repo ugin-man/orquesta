@@ -30,6 +30,7 @@ import {
   conversationActivityStateCopy,
   planStepStatusCopy,
 } from '../../presentation/user-copy';
+import { AssignmentOutputs } from './AssignmentOutputs';
 import { ChangedFiles, type OpenChangedFile } from './ChangedFiles';
 
 interface ChatSurfaceV2Props {
@@ -476,18 +477,16 @@ function OrquestaMessage({ locale, agentLabel, state, store, onOpenChangedFile }
     >
       <div className="orquesta-thread-bubble">
         {handoff && <small className="message-sender">{sourceLabel}{handoff.kind === 'result' ? (locale === 'ja' ? 'からの結果報告' : ' · Result') : ''}</small>}
+        {handoff?.kind === 'result' && <strong className="message-result-title">{handoff.title}
+          {handoff.requestRevision && <small> · {locale === 'ja' ? `第${handoff.requestRevision}版` : `Revision ${handoff.requestRevision}`}</small>}
+        </strong>}
         {!handoff && role === 'user' && (state.selectedAgentId === 'p3-coordinator' || state.selectedAgentId?.startsWith('p3-specialist-')) && <small className="message-sender">{locale === 'ja' ? '自分' : 'You'}</small>}
         {handoff?.kind === 'handoff' ? <details className="message-handoff"><summary>{handoff.title}</summary><div><MessagePrimitive.Content /></div></details> : <MessagePrimitive.Content />}
         {handoff?.work?.haltReason && <p className="message-sender">{handoff.work.haltReason === 'user_input'
           ? (locale === 'ja' ? 'ここから先は確認が必要なため、作業を止めています。' : 'Work is paused pending clarification.')
           : (locale === 'ja' ? '以前の確認には修正を再開するための具体的な指示がありません。' : 'The earlier review has no actionable instructions to resume correction.')}</p>}
-        {handoff?.work?.result && <details className="message-result-details"><summary>{locale === 'ja' ? '成果物と確認内容' : 'Artifacts and checks'}</summary>
-          {handoff.work.usage && <p className="message-sender">{locale === 'ja'
-            ? `作業 ${handoff.work.usage.workTurns}回 · 結果確認 ${handoff.work.usage.reviewTurns}回 · 修正 ${handoff.work.usage.revisions}回`
-            : `Work turns: ${handoff.work.usage.workTurns} · Reviews: ${handoff.work.usage.reviewTurns} · Revisions: ${handoff.work.usage.revisions}`}</p>}
-          <ul>{handoff.work.result.artifacts.map(file => <li key={file.path}><code>{file.path}</code></li>)}</ul>
-          <ul>{handoff.work.result.checks.map((check, index) => <li key={index}>{check}</li>)}</ul>
-        </details>}
+        {handoff?.kind === 'result' && <AssignmentOutputs result={handoff} store={store} locale={locale}
+          agentIds={new Set(state.snapshot?.agents.map(agent => agent.id))} />}
         {messageStatus === 'running' && (
           <span className="orquesta-thread-stream-state" role="status">
             <i aria-hidden="true" />{locale === 'ja' ? '応答中' : 'Responding'}

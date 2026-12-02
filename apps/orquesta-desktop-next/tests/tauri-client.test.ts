@@ -573,6 +573,15 @@ describe('TauriDesktopClient native bridge and lifecycle fences', () => {
     expect(inputOf(transport.calls.at(-1)?.args)).toMatchObject({ params: { targetAgentId: 'p3-coordinator' } });
     transport.runtimeCallResponse = Promise.resolve({ schemaVersion: 1, result: { ...view, projectId: 'wrong-project' } });
     await expect(client.assistantContext(authority, { action: 'read' })).rejects.toThrow('Assistant context response is invalid');
+    const artifact = { executionId: `EXEC-${'b'.repeat(24)}`, attempt: 0, path: 'summary.txt' };
+    const preview = { path: artifact.path, text: 'The saved summary' };
+    transport.runtimeCallResponse = Promise.resolve({ schemaVersion: 1, result: preview });
+    await expect(client.readAssignmentArtifact(authority, artifact)).resolves.toEqual(preview);
+    expect(inputOf(transport.calls.at(-1)?.args)).toMatchObject({
+      method: 'assistant.artifact.read', params: { projectId: PROJECT_ID, artifact },
+    });
+    transport.runtimeCallResponse = Promise.resolve({ schemaVersion: 1, result: { ...preview, path: 'unrelated.txt' } });
+    await expect(client.readAssignmentArtifact(authority, artifact)).rejects.toThrow('Assignment artifact response is invalid');
     await client.dispose();
   });
 

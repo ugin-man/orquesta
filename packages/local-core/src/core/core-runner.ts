@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { AssistantConversation } from './assistant-conversation';
 import { prepareDirectAgentConversation } from './direct-agent-conversation';
+import { readAssignmentArtifact } from './specialist-execution';
 import { P3_ASSISTANT_ID, P3_COORDINATOR_ID, isP3Specialist } from '../contracts/p3-assistant';
 import { specialistContexts, readSpecialistProfile } from './luca-specialist-provisioner';
 import { CoordinatorPlanning } from './coordinator-planning';
@@ -212,14 +213,18 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
       .map(async agent => ({ ...(await readSpecialistProfile(projectRoot, agent.id) ?? {}), id: agent.id, title: agent.displayName, specialty: agent.roleSummary ?? agent.role })));
   }, () => repository.refresh(), resolveDesktopOperationRoot);
   let planningRequested = false, planningRunning = false;
+  let planningRetry: ReturnType<typeof setTimeout> | undefined;
   const kickPlanning = () => {
+    clearTimeout(planningRetry);
+    if (!writerLeases.hasSelectedWriter()) return;
     planningRequested = true;
     if (planningRunning) return;
     planningRunning = true;
     void (async () => {
       try { while (planningRequested) {
         planningRequested = false;
-        await writerLeases.runSelected(({ rootPath, projectId }) => planning.pump(rootPath, projectId));
+        const pending = await writerLeases.runSelected(({ rootPath, projectId }) => planning.pump(rootPath, projectId));
+        if (pending && !planningRequested) planningRetry = setTimeout(kickPlanning, 5000).unref();
       } } catch (error) { console.error('Coordinator queue is awaiting recovery', error); }
       finally { planningRunning = false; if (planningRequested) kickPlanning(); }
     })();
@@ -244,6 +249,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
     }
     if (notification.kind === 'provider_connection') {
       void repository.refreshAvailableSkills(notification.state === 'connected');
+      if (notification.state === 'connected' && writerLeases.hasSelectedWriter()) kickPlanning();
       return;
     }
     void writerLeases.runSelected(async ({ rootPath }) => {
@@ -294,6 +300,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
   repository.subscribe((snapshot) => send({ type: 'repository.snapshot.changed', snapshot }));
 
   const stop = () => {
+    clearTimeout(planningRetry);
     void writerLeases.close(async () => {
       await runtime.clearAttachmentAuthority();
       await Promise.all([runtime.shutdown(), repository.stop()]);
@@ -321,6 +328,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
           }
           try {
             if (writerLeases.hasSelectedWriter()) {
+              clearTimeout(planningRetry);
               await repository.stop({ keepSubscriptions: true });
               await writerLeases.release();
             }
@@ -446,6 +454,9 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
               : await contexts.read(request.rootPath, request.projectId);
           if (request.type === 'assistant.initialize') await repository.refresh();
           send({ type: 'assistant.context.result', correlationId: request.correlationId, context });
+        } else if (request.type === 'assistant.artifact.read') {
+          const artifact = await readAssignmentArtifact(request.rootPath, request.projectId, request.artifact);
+          send({ type: 'assistant.artifact.result', correlationId: request.correlationId, artifact });
         } else if (request.type === 'assistant.requests.read' || request.type === 'assistant.requests.update') {
           if (!await assistant.contexts.initialized(request.rootPath, request.projectId)) throw new Error('assistant_context_not_initialized');
           const intake = await requestIntake(request.rootPath, request.projectId);
