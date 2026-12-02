@@ -202,17 +202,19 @@ test('a human skill mention uses the project catalog on both send and steer', as
   }
 });
 
-test('a composer selection emits a native plugin mention on send and steer and fails closed when disabled', async () => {
+test('a composer selection emits a native plugin mention on send and steer and fails closed when MCP is unconfirmed', async () => {
   const { adapter } = createAdapterDouble();
   const plugin = { id: 'calendar@local', name: 'calendar', displayName: 'Cloud Calendar',
-    description: 'Check calendar availability', externalAppsReady: true };
+    description: 'Check calendar availability', externalAppsReady: true, mcpStatus: 'connected' };
   const listPlugins = vi.fn(async () => ({ ok: true, plugins: [plugin] }));
   adapter.listComposerPlugins = listPlugins;
   const service = new DesktopCodexService({ adapter, messageLedger: null });
   try {
     const source = { projectId: 'repo-1', rootPath: process.cwd(), targetAgentId: 'frontend' };
     const [capability] = await service.getComposerCapabilities(source.rootPath);
-    expect(capability).toMatchObject({ kind: 'plugin', name: plugin.displayName, externalAppsReady: true });
+    expect(capability).toMatchObject({
+      kind: 'plugin', name: plugin.displayName, externalAppsReady: true, mcpStatus: 'connected',
+    });
     const text = selectComposerCapability('来週の予定を確認して', capability);
     const send = { ...source, threadId: null, requestedModel: null, recommendedModel: null, attachments: [],
       humanSkillMentions: true, text };
@@ -230,10 +232,10 @@ test('a composer selection emits a native plugin mention on send and steer and f
     });
     expect(listPlugins).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: source.rootPath, threadId: turn.threadId }));
 
-    listPlugins.mockResolvedValue({ ok: true, plugins: [] });
-    await expect(service.sendMessage({ ...send, correlationId: 'disabled-plugin-send' })).rejects
+    listPlugins.mockResolvedValue({ ok: true, plugins: [{ ...plugin, mcpStatus: 'unconfirmed' }] });
+    await expect(service.sendMessage({ ...send, correlationId: 'unconfirmed-plugin-send' })).rejects
       .toMatchObject({ code: 'COMPOSER_CAPABILITY_UNAVAILABLE', details: { terminalOutcome: 'failed' } });
-    await expect(service.steerTurn({ ...steer, correlationId: 'disabled-plugin-steer' })).rejects
+    await expect(service.steerTurn({ ...steer, correlationId: 'unconfirmed-plugin-steer' })).rejects
       .toMatchObject({ code: 'COMPOSER_CAPABILITY_UNAVAILABLE' });
     expect(adapter.startTurn).toHaveBeenCalledTimes(1);
     expect(adapter.steerTurn).toHaveBeenCalledTimes(1);

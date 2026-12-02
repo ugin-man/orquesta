@@ -426,6 +426,7 @@ export interface ProjectMapUiSnapshot {
 export interface OrquestaUiSnapshot {
   project: ProjectUiModel;
   availableComposerCapabilities?: ComposerCapability[];
+  composerCapabilityConversation?: { agentId: string; threadId: string };
   participants: ProjectParticipantUiModel[];
   agents: AgentUiModel[];
   tasks: TaskUiModel[];

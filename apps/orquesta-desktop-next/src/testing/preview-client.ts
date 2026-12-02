@@ -677,7 +677,7 @@ export class PreviewDesktopClient implements DesktopClient {
     return clone(this.#journey?.snapshot(this.#snapshot) ?? this.#snapshot);
   }
 
-  async readSnapshot(_authority: RuntimeAuthority, _options?: { refreshComposerCapabilities?: boolean }): Promise<WorkspaceSnapshot> {
+  async readSnapshot(_authority: RuntimeAuthority, _options?: { refreshComposerCapabilities?: boolean; composerTargetAgentId?: string }): Promise<WorkspaceSnapshot> {
     return this.#readPreviewSnapshot();
   }
 

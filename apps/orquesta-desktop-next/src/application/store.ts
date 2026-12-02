@@ -1968,7 +1968,12 @@ export class ApplicationStore {
 
   async refreshComposerCapabilities(): Promise<void> {
     const guard = this.#guard();
-    if (guard) await this.#client.readSnapshot(guard.authority, { refreshComposerCapabilities: true }).catch(() => undefined);
+    if (guard && this.#state.selectedAgentId) {
+      await this.#client.readSnapshot(guard.authority, {
+        refreshComposerCapabilities: true,
+        composerTargetAgentId: this.#state.selectedAgentId,
+      }).catch(() => undefined);
+    }
   }
 
   async sendMessage(): Promise<void> {

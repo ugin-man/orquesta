@@ -1252,7 +1252,9 @@ describe('Desktop Next work-first shell', () => {
     await waitFor(() => expect(screen.getByLabelText('Instruction to agent')).toBeEnabled());
     const draft = screen.getByLabelText('Instruction to agent');
     fireEvent.focus(draft);
-    expect(read).toHaveBeenCalledWith(expect.anything(), { refreshComposerCapabilities: true });
+    expect(read).toHaveBeenCalledWith(expect.anything(), {
+      refreshComposerCapabilities: true, composerTargetAgentId: expect.any(String),
+    });
     fireEvent.change(draft, { target: { value: 'スケッチを描いて' } });
     expect(screen.queryByLabelText('Suggestion from Luca')).toBeNull();
     fireEvent.compositionStart(draft);
@@ -1273,6 +1275,31 @@ describe('Desktop Next work-first shell', () => {
     expect(readComposerSelection(send.mock.calls[0][1].text)).toMatchObject({
       kind: 'plugin', id, text: '来週の予定を確認して',
     });
+  });
+
+  test.each([
+    { agentId: 'orchestrator', mcpStatus: 'connected', visible: true },
+    { agentId: 'another-agent', mcpStatus: 'connected', visible: false },
+    { agentId: 'orchestrator', mcpStatus: 'unconfirmed', visible: false },
+  ] as const)('keeps MCP suggestions scoped to the current conversation ($agentId, $mcpStatus)', async ({ agentId, mcpStatus, visible }) => {
+    const client = withBootstrap(new PreviewDesktopClient(), bootstrap => ({
+      ...bootstrap,
+      snapshot: bootstrap.snapshot && {
+        ...bootstrap.snapshot,
+        composerCapabilityConversation: { agentId, threadId: 'calendar-thread' },
+        availableComposerCapabilities: [{
+          id: 'a'.repeat(32), kind: 'plugin', name: 'Calendar', description: 'Schedule meetings',
+          enabled: true, mcpStatus,
+        }],
+      },
+    }));
+    render(<App client={client} />);
+    await screen.findByLabelText('Instruction to agent');
+    await waitFor(() => expect(screen.getByLabelText('Instruction to agent')).toBeEnabled());
+    const draft = screen.getByLabelText('Instruction to agent');
+    fireEvent.change(draft, { target: { value: 'スケ' } });
+    if (visible) expect(await screen.findByText(/MCP connection observed/)).toBeVisible();
+    else expect(screen.queryByLabelText('Suggestion from Luca')).toBeNull();
   });
 
   test('shows legacy project state as preserved migration work instead of a raw bootstrap error', async () => {

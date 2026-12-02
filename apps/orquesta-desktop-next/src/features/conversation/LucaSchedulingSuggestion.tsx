@@ -17,6 +17,7 @@ export function LucaSchedulingSuggestion({ capability, locale, onApply, onDismis
         ? (locale === 'ja' ? 'プラグイン · 導入済み・有効' : 'Plugin · Installed and enabled')
         : (locale === 'ja' ? 'スキル' : 'Skill')}
         {capability.externalAppsReady && (locale === 'ja' ? ' · 外部アプリ利用可' : ' · External app ready')}
+        {capability.mcpStatus === 'connected' && (locale === 'ja' ? ' · この会話でMCP接続を確認' : ' · MCP connection observed in this conversation')}
       </small>
     </span>
     <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={onApply}>

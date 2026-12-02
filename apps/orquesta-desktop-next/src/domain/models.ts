@@ -224,6 +224,7 @@ export interface InspectionRun {
 
 export interface WorkspaceSnapshot {
   availableComposerCapabilities?: ComposerCapability[];
+  composerCapabilityConversation?: { agentId: string; threadId: string };
   project: ProjectSummary & {
     summary: string;
     nextMilestone: string | null;

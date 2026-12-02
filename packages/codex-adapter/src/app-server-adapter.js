@@ -17,6 +17,7 @@ const { createDynamicToolRelay } = require("./dynamic-tool-relay");
 const { createJsonlTransport } = require("./jsonl-transport");
 const { createModelEvidence } = require("./model-evidence");
 const { normalizeAppServerFrame } = require("./provider-contract");
+const { createComposerMcpConnections } = require("./composer-mcp-connections");
 const { readComposerPlugins } = require("./composer-plugins");
 const { resolveBundledCodexRuntime } = require("./runtime-path");
 
@@ -123,6 +124,9 @@ function createAppServerAdapter({
   const pendingFinalResponses = new Set();
   const pendingThreadUnsubscribes = new Set();
   const threadCorrelations = new Map();
+  const composerMcp = createComposerMcpConnections(threadId => {
+    emitEvent({ type: "composer_mcp_changed", thread_id: threadId });
+  });
   const pendingThreadCorrelations = new Map();
   const pendingTurnStarts = new Map();
   const orphanThreadFrames = new Map();
@@ -206,6 +210,7 @@ function createAppServerAdapter({
         disconnectFinalResponses();
         activeTurns.clear();
         threadCorrelations.clear();
+        composerMcp.clear();
         pendingThreadCorrelations.clear();
         pendingTurnStarts.clear();
         pendingThreadCreates = 0;
@@ -445,7 +450,28 @@ function createAppServerAdapter({
       }
       validateServerMessage(schema.server_notifications, message, "server notification");
       const params = message.params;
+      if (message.method === "mcpServer/startupStatus/updated") {
+        if (typeof params.threadId !== "string" || !params.threadId) return;
+        if (pendingThreadCorrelations.has(params.threadId)
+            || (pendingThreadCreates > 0 && !threadCorrelations.has(params.threadId))) {
+          queueOrphanFrame(orphanThreadFrames, params.threadId, { kind: "notification", message });
+          return;
+        }
+        if (["ready", "starting", "failed", "cancelled"].includes(params.status)) {
+          composerMcp.observe(params.threadId, params.name, params.status === "ready");
+        }
+        return;
+      }
+      if (message.method === "thread/closed"
+          || (message.method === "thread/status/changed" && ["notLoaded", "systemError"].includes(params.status?.type))) {
+        composerMcp.forget(params.threadId);
+      }
+      if (message.method === "skills/changed") {
+        composerMcp.invalidate();
+        return;
+      }
       if (message.method === "account/updated") {
+        composerMcp.invalidate();
         emitEvent({
           type: "account_updated",
           auth_mode: params.authMode ?? null,
@@ -462,6 +488,14 @@ function createAppServerAdapter({
         });
         return;
       }
+      if (message.method === "item/completed" && params.item?.type === "mcpToolCall") {
+        const { pluginId, server, status } = params.item;
+        if (status === "failed") composerMcp.observe(params.threadId, server, false);
+        if (status === "completed" && (pluginId === null || typeof pluginId === "string")) {
+          composerMcp.observe(params.threadId, server, true, pluginId);
+        }
+      }
+      if (["thread/closed", "thread/status/changed"].includes(message.method)) return;
       if (message.method === "thread/started") {
         if (pendingThreadCorrelations.has(params.thread.id) || pendingThreadCreates > 0) {
           queueOrphanFrame(orphanThreadFrames, params.thread.id, { kind: "notification", message });
@@ -681,6 +715,7 @@ function createAppServerAdapter({
         disconnectFinalResponses();
         activeTurns.clear();
         threadCorrelations.clear();
+        composerMcp.clear();
         pendingThreadCorrelations.clear();
         pendingTurnStarts.clear();
         pendingThreadCreates = 0;
@@ -852,6 +887,7 @@ function createAppServerAdapter({
             throw new Error("schema validation failed: thread/start response missing thread.id");
           }
           threadCorrelations.set(result.thread.id, correlationId);
+          composerMcp.bind(result.thread.id, result.cwd);
           pendingThreadCreates -= 1;
           pendingCreate = false;
           await flushOrphanFrames(orphanThreadFrames, result.thread.id);
@@ -909,6 +945,7 @@ function createAppServerAdapter({
             throw new Error("schema validation failed: thread/resume response missing thread.id");
           }
           threadCorrelations.set(result.thread.id, correlationId);
+          composerMcp.bind(result.thread.id, result.cwd);
           endPendingThreadResume(threadId);
           pendingCorrelation = false;
           await flushOrphanFrames(orphanThreadFrames, result.thread.id);
@@ -1367,6 +1404,7 @@ function createAppServerAdapter({
           disconnectFinalResponses();
           activeTurns.clear();
           threadCorrelations.clear();
+          composerMcp.clear();
           pendingThreadCorrelations.clear();
           pendingTurnStarts.clear();
           pendingThreadCreates = 0;
@@ -1402,7 +1440,7 @@ function createAppServerAdapter({
   });
   return Object.freeze({
     ...adapter,
-    listComposerPlugins({ correlationId, cwd, matchesPlugin, threadId = null }) {
+    listComposerPlugins({ correlationId, cwd, matchesPlugin, threadId = null, includeUnconfirmed = false }) {
       assertCorrelationId(correlationId);
       return run("listComposerPlugins", correlationId, async () => {
         const paths = typeof cwd === "string" && /^(?:[a-z]:[\\/]|\\\\)/i.test(cwd) ? path.win32 : path;
@@ -1414,7 +1452,11 @@ function createAppServerAdapter({
           const result = await connection.request(method, params);
           validateResponse(method, result);
           return result;
-        }, { cwd, matchesPlugin, threadId });
+        }, {
+          cwd, matchesPlugin, threadId, includeUnconfirmed,
+          hasMcpEvidence: () => composerMcp.hasEvidence(threadId, cwd),
+          confirmsMcp: (pluginId, name, uniqueOwner) => composerMcp.confirms(threadId, cwd, pluginId, name, uniqueOwner),
+        });
         if (transport !== connection) throw new Error("Provider connection changed during plugin discovery");
         return success("listComposerPlugins", correlationId, { plugins });
       });
@@ -1441,6 +1483,7 @@ function createAppServerAdapter({
           }
           if (transport !== connection) throw new Error("Provider connection changed during thread/unsubscribe");
           threadCorrelations.delete(threadId);
+          composerMcp.forget(threadId);
           return success("unsubscribeThread", correlationId, { thread_id: threadId, subscription_status: result.status });
         } finally {
           if (transport === connection) pendingThreadUnsubscribes.delete(threadId);

@@ -101,7 +101,7 @@ export interface DesktopClient {
   stopRuntime(authority: RuntimeAuthority, expectedStatusRevision: number): Promise<RuntimeStatus>;
   refreshStatus(renderer: RendererAuthority): Promise<RuntimeStatus>;
 
-  readSnapshot(authority: RuntimeAuthority, options?: { refreshComposerCapabilities?: boolean }): Promise<WorkspaceSnapshot>;
+  readSnapshot(authority: RuntimeAuthority, options?: { refreshComposerCapabilities?: boolean; composerTargetAgentId?: string }): Promise<WorkspaceSnapshot>;
   readComposerRuntimeOptions(renderer: RendererAuthority): Promise<ComposerRuntimeOptions>;
   bootstrapProject(authority: RuntimeAuthority): Promise<ProjectBootstrapResult>;
   assistantContext?(authority: RuntimeAuthority, input: AssistantContextAction): Promise<AssistantContextView>;

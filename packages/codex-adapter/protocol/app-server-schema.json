@@ -127,6 +127,22 @@
       "required": ["method", "params"],
       "params_required": ["success"]
     },
+    "mcpServer/startupStatus/updated": {
+      "required": ["method", "params"],
+      "params_required": ["threadId", "name", "status"]
+    },
+    "thread/status/changed": {
+      "required": ["method", "params"],
+      "params_required": ["threadId", "status"]
+    },
+    "thread/closed": {
+      "required": ["method", "params"],
+      "params_required": ["threadId"]
+    },
+    "skills/changed": {
+      "required": ["method", "params"],
+      "params_required": []
+    },
     "thread/started": {
       "required": ["method", "params"],
       "params_required": ["thread"]

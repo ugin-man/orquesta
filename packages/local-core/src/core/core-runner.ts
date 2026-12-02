@@ -186,6 +186,7 @@ export interface DesktopCoreTransport {
 export function runDesktopCore(runtime: DesktopCodexService, coreTransport: DesktopCoreTransport): void {
   const writerLeases = new ProjectWriterLease();
   runtime.enableSessionContinuity?.();
+  const sessionBindings = new SessionBindingResolver();
   const repository = new RepositoryRuntime({
     readProjectFiles: async (rootPath, signal) => {
       const { files, truncated, incomplete } = await scanProjectFileInventory({ workspaceRoot: rootPath, maxEntries: 10_000, signal });
@@ -198,11 +199,16 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
     },
     enrichSkills: (rootPath, skills, signal) => enrichSkillCatalog(rootPath, skills, signal,
       (request, abort) => runtime.generateSkillCues(request, abort)),
-    readAvailableSkills: rootPath => runtime.getComposerCapabilities(rootPath),
+    readAvailableSkills: async (rootPath, projectId, agentId) => {
+      // Obtain the same durable owner as normal dispatch. Renderer input can
+      // name an agent but cannot supply a provider thread to inspect.
+      const owner = agentId ? await sessionBindings.resolveDispatchSession(rootPath, projectId, agentId).catch(() => null) : null;
+      const threadId = owner?.threadId;
+      return { capabilities: await runtime.getComposerCapabilities(rootPath, threadId), threadId };
+    },
   });
   const inspections = new InspectionRunController({ runtime });
   const workflows = new WorkflowRunController({ runtime });
-  const sessionBindings = new SessionBindingResolver();
   const planning = new CoordinatorPlanning(runtime, async projectId => {
     const snapshot = repository.getSnapshot();
     if (snapshot.project.id !== projectId || !snapshot.project.rootPathLabel) return [];
@@ -240,6 +246,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
   const send = (event: CoreEvent) => coreTransport.postMessage(event);
   let selectedProject: Omit<RepositorySelectRequest, 'type' | 'correlationId' | 'attachmentSealedRoot'> | null = null;
   let bootstrapInFlight: Promise<ProjectBootstrapResult> | null = null;
+  runtime.subscribeComposerMcpChanges?.(threadId => repository.scheduleComposerMcpRefresh(threadId));
   runtime.subscribe((notification) => {
     send({ type: 'runtime.notification', notification });
     if ((notification.kind === 'turn_completed' || notification.kind === 'turn_failed') && selectedProject) {
@@ -410,7 +417,11 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
         } else if (request.type === 'repository.get-snapshot') {
           const snapshot = repository.getSnapshot();
           repository.scheduleProjectFiles();
-          if (request.refreshComposerCapabilities) void repository.refreshAvailableSkills();
+          if (request.refreshComposerCapabilities) {
+            const requestedAgentId = request.composerTargetAgentId;
+            const agentId = snapshot.agents.find(agent => agent.id === requestedAgentId)?.id ?? null;
+            void repository.refreshAvailableSkills(true, agentId);
+          }
           send({ type: 'repository.snapshot.result', correlationId: request.correlationId, snapshot });
         } else if (request.type === 'business.work-orders.read') {
           const rootPath = writerLeases.selectedRootPath;
