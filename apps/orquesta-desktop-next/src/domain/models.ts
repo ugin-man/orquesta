@@ -1,4 +1,5 @@
 import type { ComposerCapability } from '../../../../packages/local-core/src/shared/composer-capability';
+import type { LucaProjectInsight } from '../../../../packages/local-core/src/contracts/luca-project-insight';
 export type RuntimeLifecycle = 'Stopped' | 'Starting' | 'Ready' | 'Stopping' | 'Failed';
 
 export interface RendererAuthority {
@@ -243,6 +244,7 @@ export interface WorkspaceSnapshot {
   inspectionRuns: InspectionRun[];
   /** Optional read-only projection supplied by the project-structure/activity-ledger read seam. */
   projectMap?: ProjectMapReadModel;
+  projectInsight?: LucaProjectInsight;
 }
 
 export interface ProjectMapFile {

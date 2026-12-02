@@ -3,6 +3,7 @@ import path from 'node:path';
 import { isGeneratedDirectoryName } from '@orquesta/project-structure/src/project-file-inventory.js';
 import type { OrquestaUiSnapshot, ProjectMapUiSnapshot } from '../contracts/orquesta-ui';
 import { readRepositorySnapshot } from './repository-reader';
+import { LucaProjectInsights } from './luca-project-insights';
 
 type SkillCatalog = NonNullable<OrquestaUiSnapshot['availableComposerCapabilities']>;
 type SkillCatalogRead = (rootPath: string, projectId: string, agentId: string | null) => Promise<{
@@ -31,6 +32,7 @@ export interface RepositoryRuntimeOptions {
   readAvailableSkills?: SkillCatalogRead;
   enrichSkills?: (rootPath: string, catalog: SkillCatalog, signal: AbortSignal) => AsyncIterable<SkillCatalog>;
   readProjectFiles?: (rootPath: string, signal: AbortSignal) => Promise<FileInventory>;
+  inferProjectInsight?: ConstructorParameters<typeof LucaProjectInsights>[0];
 }
 
 function defaultWatchDirectory(
@@ -93,6 +95,7 @@ export class RepositoryRuntime {
   #inventoryAbort: AbortController | null = null;
   #inventoryTimer: ReturnType<typeof setTimeout> | null = null;
   #rescanRequested = false;
+  readonly #insights?: LucaProjectInsights;
 
   constructor(options: RepositoryRuntimeOptions = {}) {
     this.#readSnapshot = options.readSnapshot ?? ((rootPath, projectId) => readRepositorySnapshot(rootPath, { projectId }));
@@ -101,6 +104,13 @@ export class RepositoryRuntime {
     this.#readAvailableSkills = options.readAvailableSkills;
     this.#enrichSkills = options.enrichSkills;
     this.#readProjectFiles = options.readProjectFiles;
+    if (options.inferProjectInsight) {
+      this.#insights = new LucaProjectInsights(options.inferProjectInsight, () => this.#emit());
+    }
+  }
+
+  setInsightProviderConnected(connected: boolean): void {
+    this.#insights?.setConnected(connected);
   }
 
   subscribe(listener: (snapshot: OrquestaUiSnapshot) => void): () => void {
@@ -110,6 +120,7 @@ export class RepositoryRuntime {
 
   async select(input: { projectId: string; rootPath: string }): Promise<OrquestaUiSnapshot> {
     const watchGeneration = ++this.#watchGeneration;
+    this.#insights?.reset();
     this.#resetSkills();
     this.#resetInventory();
     this.#closeWatchers();
@@ -123,6 +134,7 @@ export class RepositoryRuntime {
     this.#projectId = input.projectId;
     this.#snapshot = structuredClone(next);
     this.#initialized = true;
+    this.#projectInsight();
     this.#rootPath = next.project.rootPathLabel ?? input.rootPath;
     if (this.#startWatching(this.#rootPath, watchGeneration)) {
       this.#snapshot.project.repositoryDisplayState = 'watching';
@@ -135,6 +147,7 @@ export class RepositoryRuntime {
 
   selectUninitialized(input: { projectId: string; rootPath: string }): OrquestaUiSnapshot {
     this.#watchGeneration += 1;
+    this.#insights?.reset();
     this.#resetSkills();
     this.#resetInventory();
     this.#skills = undefined;
@@ -336,6 +349,7 @@ export class RepositoryRuntime {
 
   async stop({ keepSubscriptions = false } = {}): Promise<void> {
     this.#watchGeneration += 1;
+    this.#insights?.reset();
     this.#resetSkills();
     this.#resetInventory();
     this.#clearRefreshTimer();
@@ -420,8 +434,17 @@ export class RepositoryRuntime {
     this.#inventoryWatcher = null;
   }
 
+  #projectInsight(): void {
+    if (!this.#insights || !this.#snapshot) return;
+    const available = this.#initialized && this.#snapshot.project.status !== 'offline'
+      && this.#snapshot.agents.some(agent => agent.id === 'orquesta-admin');
+    this.#insights.observe(available ? this.#snapshot.projectMap : undefined);
+    this.#snapshot.projectInsight = this.#insights.current;
+  }
+
   #emit(): void {
     if (!this.#snapshot) return;
+    this.#projectInsight();
     for (const listener of this.#listeners) listener(structuredClone(this.#snapshot));
   }
 

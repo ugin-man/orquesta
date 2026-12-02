@@ -199,6 +199,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
     },
     enrichSkills: (rootPath, skills, signal) => enrichSkillCatalog(rootPath, skills, signal,
       (request, abort) => runtime.generateSkillCues(request, abort)),
+    inferProjectInsight: (request, signal) => runtime.inferProjectInsight(request, signal),
     readAvailableSkills: async (rootPath, projectId, agentId) => {
       // Obtain the same durable owner as normal dispatch. Renderer input can
       // name an agent but cannot supply a provider thread to inspect.
@@ -253,6 +254,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
       repository.scheduleProjectFiles();
     }
     if (notification.kind === 'provider_connection') {
+      repository.setInsightProviderConnected(notification.state === 'connected');
       void repository.refreshAvailableSkills(notification.state === 'connected');
       if (notification.state === 'connected' && writerLeases.hasSelectedWriter()) kickPlanning();
       return;

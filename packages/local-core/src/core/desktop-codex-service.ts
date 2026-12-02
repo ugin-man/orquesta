@@ -9,6 +9,7 @@ import type { ConversationActivityBackfillRecord, ConversationMessage, Conversat
 import type { AgentSessionGeneration, ProjectCodexThread } from './session-binding-resolver';
 import type { LucaAnswerPayload } from '../contracts/luca';
 import type { SkillCueRequest } from './luca-skill-catalog';
+import type { LucaInferenceRequest } from './luca-project-insights';
 import type { InspectionKind } from '../contracts/orquesta-ui';
 import { LUCA_MODEL, LUCA_TARGET_AGENT_ID } from '../shared/luca-runtime-profile';
 import { P3_ASSISTANT_ID, P3_COORDINATOR_ID, isP3Specialist } from '../contracts/p3-assistant';
@@ -2249,12 +2250,20 @@ export class DesktopCodexService {
   }
 
   async generateSkillCues(request: SkillCueRequest, callerSignal: AbortSignal): Promise<unknown> {
+    return this.#inferWithLuca({ ...request, input: request.skills }, callerSignal);
+  }
+
+  async inferProjectInsight(request: LucaInferenceRequest, callerSignal: AbortSignal): Promise<unknown> {
+    return this.#inferWithLuca(request, callerSignal);
+  }
+
+  async #inferWithLuca(request: LucaInferenceRequest, callerSignal: AbortSignal): Promise<unknown> {
     if (this.shutdownRequested) throw new Error('Codex runtime is shutting down');
     const signal = AbortSignal.any([callerSignal, AbortSignal.timeout(180_000)]);
     signal.throwIfAborted();
     const adapter = await this.adapter();
-    const cwd = await mkdtemp(path.join(tmpdir(), 'orquesta-luca-catalog-'));
-    const correlationId = 'luca-skill-cues-' + randomUUID();
+    const cwd = await mkdtemp(path.join(tmpdir(), 'orquesta-luca-inference-'));
+    const correlationId = 'luca-inference-' + randomUUID();
     let threadId: string | null = null;
     let turnId: string | null = null;
     let completed = false;
@@ -2266,10 +2275,10 @@ export class DesktopCodexService {
     try {
       signal.throwIfAborted();
       const info = requireSuccessfulResult(await adapter.runtimeInfo({ correlationId, cwd, probe: true, includeMcpServerNames: true }), 'runtimeInfo');
-      if (!Array.isArray(info.mcp_server_names)) throw new Error('luca_catalog_tool_configuration_unavailable');
+      if (!Array.isArray(info.mcp_server_names)) throw new Error('luca_inference_tool_configuration_unavailable');
       const models = Array.isArray(info.models) ? info.models.map(record).filter(candidate => typeof candidate?.id === 'string') : [];
       const model = models.find(candidate => candidate.id === LUCA_MODEL) ?? models.find(candidate => candidate.isDefault) ?? models[0];
-      if (!model) throw new Error('luca_catalog_model_unavailable');
+      if (!model) throw new Error('luca_inference_model_unavailable');
       const supportsLow = Array.isArray(model.supportedReasoningEfforts) && model.supportedReasoningEfforts.some(entry => record(entry)?.effort === 'low');
       // The bundled Codex TUI uses the same kind of detached thread to generate chat titles.
       const disabledFeatures = ['apps', 'shell_tool', 'shell_snapshot', 'unified_exec', 'code_mode', 'code_mode_only',
@@ -2289,19 +2298,19 @@ export class DesktopCodexService {
         },
       } }), 'createThread');
       threadId = nonEmptyString(created.thread_id);
-      if (!threadId || record(created.runtime_profile)?.sandbox !== 'read-only') throw new Error('luca_catalog_thread_unavailable');
+      if (!threadId || record(created.runtime_profile)?.sandbox !== 'read-only') throw new Error('luca_inference_thread_unavailable');
       signal.throwIfAborted();
       const started = requireSuccessfulResult(await adapter.startTurn({
         correlationId, threadId,
-        input: [{ type: 'text', text: JSON.stringify(request.skills), text_elements: [] }],
+        input: [{ type: 'text', text: JSON.stringify(request.input), text_elements: [] }],
         params: { outputSchema: request.outputSchema, ...(supportsLow && { effort: 'low' }) },
         onFinalResponse: (result: Reply) => { completed = true; finish(result); },
       }), 'startTurn');
       turnId = nonEmptyString(started.turn_id);
-      if (!turnId) throw new Error('luca_catalog_turn_unavailable');
+      if (!turnId) throw new Error('luca_inference_turn_unavailable');
       const result = await reply;
       signal.throwIfAborted();
-      if (result.status !== 'completed' || !result.text) throw new Error('luca_catalog_response_unavailable');
+      if (result.status !== 'completed' || !result.text) throw new Error('luca_inference_response_unavailable');
       return JSON.parse(result.text);
     } finally {
       signal.removeEventListener('abort', cancel);
