@@ -1,6 +1,6 @@
 import type { SessionBindingV1 } from '@orquesta/contracts';
 import { readRuntimeBindingEvidence } from './runtime-binding-store';
-import { SessionBindingStore, type SessionBindingReadResult } from './session-binding-store';
+import { SessionBindingStore, sessionBindingLineage, type SessionBindingReadResult } from './session-binding-store';
 
 export interface ProjectCodexThread {
   id: string;
@@ -94,6 +94,16 @@ export class SessionBindingResolver {
   }
 
   async resolveActiveSession(rootPath: string, projectId: string, agentId: string): Promise<ActiveAgentSession> {
+    return this.#resolveOwner(rootPath, projectId, agentId, false);
+  }
+
+  // Dispatch can recover a checkpointed owner. Other callers that require
+  // work admission still use resolveActiveSession.
+  async resolveDispatchSession(rootPath: string, projectId: string, agentId: string, registeredThreadId?: string): Promise<ActiveAgentSession> {
+    return this.#resolveOwner(rootPath, projectId, agentId, true, registeredThreadId);
+  }
+
+  async #resolveOwner(rootPath: string, projectId: string, agentId: string, forDispatch: boolean, registeredThreadId?: string): Promise<ActiveAgentSession> {
     const { bindings, runtimeAuthorityId, expectedVisibility } = await this.#read(rootPath, projectId);
     const matches = bindings.filter((binding) => (
       binding.agent_id === agentId
@@ -101,8 +111,8 @@ export class SessionBindingResolver {
       && binding.handoff_status === 'accepted'
       && binding.binding_status === 'bound'
       && binding.ownership_status === 'owner'
-      && ['active', 'rotation_preparing', 'rotation_pending'].includes(binding.rotation_state)
-      && binding.accepts_new_work
+      && ((['active', 'rotation_preparing', 'rotation_pending'].includes(binding.rotation_state) && binding.accepts_new_work)
+        || (forDispatch && ['rotation_required', 'draining', 'checkpointed'].includes(binding.rotation_state)))
       && binding.runtime_authority_id === runtimeAuthorityId
       && binding.visibility === expectedVisibility
     ));
@@ -111,6 +121,9 @@ export class SessionBindingResolver {
     }
     if (matches.length > 1) {
       fail('SESSION_BINDING_ACTIVE_OWNER_AMBIGUOUS', `Agent ${agentId} has multiple accepted active owner bindings`);
+    }
+    if (registeredThreadId && !sessionBindingLineage(bindings, matches[0]).some(row => row.thread_id === registeredThreadId)) {
+      fail('SESSION_BINDING_OWNER_LINEAGE_MISMATCH', 'The registered session is outside the current owner lineage');
     }
     return {
       threadId: matches[0].thread_id,

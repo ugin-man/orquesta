@@ -230,6 +230,24 @@ test('production composition bootstraps Foundation sessions, TaskPort v3, and re
   expect(runtime.readTurnStatus).toHaveBeenCalledTimes(3);
   expect(runtime.listConversation).toHaveBeenCalledTimes(3);
 
+  const store = new SessionBindingStore({ verifyRuntimeAuthority: async () => {} });
+  const predecessor = sessions.state.sessions.find(session => session.agent_id === 'orquesta-admin')!;
+  const successorSessionId = 'luca-rotation';
+  const scope = { rootPath: root, projectId: PROJECT_ID };
+  let revision = sessions.state.revision;
+  let stamp = Date.parse(predecessor.updated_at);
+  const nextStamp = () => new Date(++stamp).toISOString();
+  for (const to of ['rotation_preparing', 'rotation_pending', 'draining', 'checkpointed'] as const) {
+    await store.transitionOwnerRotation({ ...scope, expectedRevision: revision++, sessionId: predecessor.session_id,
+      to, changedAt: nextStamp() });
+  }
+  await expect(service.bootstrap({ bootstrapId: BOOTSTRAP_ID })).resolves.toMatchObject({ status: 'ready', no_write: true });
+  await store.stageRotationCandidate({ ...scope, expectedRevision: revision++, predecessorSessionId: predecessor.session_id,
+    successorSessionId, successorThreadId: 'luca-thread-2', changedAt: nextStamp(), attachmentToolState: 'supported' });
+  await store.verifyRotationCandidate({ ...scope, expectedRevision: revision++, successorSessionId,
+    handoffTurnId: 'luca-handoff-2', acceptedAt: nextStamp(), runtimeAuthorityId: predecessor.runtime_authority_id! });
+  await store.acceptRotationCandidate({ ...scope, expectedRevision: revision, successorSessionId, changedAt: nextStamp() });
+
   const second = await service.bootstrap({ bootstrapId: BOOTSTRAP_ID, userDisplayName: 'Test User' });
   expect(second).toMatchObject({ status: 'ready', no_write: true });
   expect(runtime.sendMessage).toHaveBeenCalledTimes(3);

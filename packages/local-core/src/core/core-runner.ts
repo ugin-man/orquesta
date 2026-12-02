@@ -185,6 +185,7 @@ export interface DesktopCoreTransport {
 
 export function runDesktopCore(runtime: DesktopCodexService, coreTransport: DesktopCoreTransport): void {
   const writerLeases = new ProjectWriterLease();
+  runtime.enableSessionContinuity?.();
   const repository = new RepositoryRuntime({
     readProjectFiles: async (rootPath, signal) => {
       const { files, truncated, incomplete } = await scanProjectFileInventory({ workspaceRoot: rootPath, maxEntries: 10_000, signal });
@@ -298,6 +299,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
 
   const stop = () => {
     clearTimeout(planningRetry);
+    runtime.cancelSessionContinuityWaits?.();
     void writerLeases.close(async () => {
       await runtime.clearAttachmentAuthority();
       await Promise.all([runtime.shutdown(), repository.stop()]);
@@ -476,18 +478,11 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
             ? request.targetAgentId : null;
           let activeSession;
           try {
-            activeSession = await sessionBindings.resolveActiveSession(
+            activeSession = await sessionBindings.resolveDispatchSession(
               request.rootPath,
               request.projectId,
               request.targetAgentId
             );
-            if (request.attachments.some((attachment) => attachment.kind === 'text')
-              && activeSession.attachmentToolState !== 'supported') {
-              throw new SessionBindingResolutionError(
-                'SESSION_BINDING_ATTACHMENT_TOOL_UNSUPPORTED',
-                'この会話は通常ファイル添付に未対応です。新しい会話で利用できます'
-              );
-            }
           } catch (error) {
             if (isAssistant && error instanceof SessionBindingResolutionError && error.code === 'SESSION_BINDING_ACTIVE_OWNER_MISSING'
               && await assistant.contexts.initialized(request.rootPath, request.projectId)) {

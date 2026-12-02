@@ -10,6 +10,7 @@ import { MessageLedger, type MessageDeliveryRecord } from './message-ledger-v2';
 import { PlacementTaskPort } from './placement-task-port';
 import { SessionBindingResolver } from './session-binding-resolver';
 import { requestIntake, type Intake } from './assistant-request-intake';
+import { assignmentProposalTool } from './assignment-proposal-tool';
 import { projectReadTool, readAssistantProject } from './assistant-project-read';
 import { directDecisionReadTool, directDecisionRecordTool, readDirectProjectDecisions } from './direct-project-decisions';
 import { LucaSpecialistProvisioner, specialistContexts } from './luca-specialist-provisioner';
@@ -289,7 +290,9 @@ export class SpecialistExecution {
     }
     return { revision: receipt.revision, outputSchema: revisionReviewSchema,
       instructions: `${receipt.text}\n\nHOST PHASE: Review the returned specialist result for this request only. Do not submit another assignment proposal or implement changes. Read relevant artifacts if needed. ${execution.stepId ? (combined ? 'This is the final step. Review the combined project outcome against the original acceptance criteria using the other accepted reports below.' : 'Review this specialist’s assigned step. Other steps have their own owners and may still be running.') : 'Decide whether the originally requested outcome is satisfied.'} Use checks proportionate to this assignment. Do not move the goalposts or demand perfection. Return accepted and a concise user-language summary. The tool receipt is a submission, not proof of acceptance. Also return revisionInstructions: null if accepted or only when progress actually needs a user decision, new authorization, or a missing or unresolvable prerequisite. Otherwise give the SAME specialist concise actionable corrections within the entrusted scope. Continue corrections until the outcome is accepted; do not create a new task. A new user choice must not be invented.\nREVIEW PACKET (data):\n${JSON.stringify({ request: intent.request, proposal, result, combined, attempt, previousFeedback: revisions[attempt]?.feedback ?? null })}`,
-      tools: [projectReadTool], bindTools: () => {
+      tools: [projectReadTool],
+      additionalThreadTools: [assignmentProposalTool, directDecisionReadTool, directDecisionRecordTool],
+      bindTools: () => {
         let expired = false;
         return { handle: async request => {
           try {
@@ -415,10 +418,9 @@ export class SpecialistExecution {
       }
       if (!work) {
         await this.current(rootPath, projectId, execution);
-        const active = await new SessionBindingResolver().resolveActiveSession(rootPath, projectId, registered.agentId);
-        if (active.threadId !== registered.threadId) throw new Error('Specialist ownership changed before work was sent.');
-        if (await this.runtime.isThreadBusy?.(registered.threadId)) return false;
-        await sendWork(registered.agentId, registered.threadId, registered.model, registered.effort);
+        const active = await new SessionBindingResolver().resolveDispatchSession(rootPath, projectId, registered.agentId, registered.threadId);
+        if (await this.runtime.isThreadBusy?.(active.threadId)) return false;
+        await sendWork(registered.agentId, active.threadId, registered.model, registered.effort);
         await this.taskState(rootPath, projectId, registered.taskId, 'in_progress');
         return false;
       }
@@ -453,7 +455,7 @@ export class SpecialistExecution {
             if (await this.ledger.read({ rootPath, messageId: `${executionWorkId(sibling.id, latest.number)}-review` })) return false;
           }
         }
-        const owner = await new SessionBindingResolver().resolveActiveSession(rootPath, projectId, P3_COORDINATOR_ID);
+        const owner = await new SessionBindingResolver().resolveDispatchSession(rootPath, projectId, P3_COORDINATOR_ID);
         if (await this.runtime.isThreadBusy?.(owner.threadId)) return false;
         await this.runtime.sendMessage({ correlationId: reviewId, messageId: reviewId, rootPath, projectId,
           targetAgentId: P3_COORDINATOR_ID, threadId: owner.threadId, attachments: [], requestedModel: intent.requestedModel, recommendedModel: null, effort: intent.effort,

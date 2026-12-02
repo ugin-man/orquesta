@@ -83,6 +83,23 @@ interface RecoveryMetadata {
   acquired_at: string;
 }
 
+export function sessionBindingLineage(sessions: readonly SessionBindingV1[], owner: SessionBindingV1): SessionBindingV1[] {
+  const lineage = [owner];
+  let current = owner;
+  while (current.replaces_session_id) {
+    const predecessor = sessions.find(session => session.session_id === current.replaces_session_id
+      && session.agent_id === current.agent_id && session.runtime_authority_id === current.runtime_authority_id
+      && session.visibility === current.visibility && session.handoff_status === 'accepted'
+      && session.binding_status === 'bound' && session.ownership_status === 'superseded'
+      && session.replaced_by_session_id === current.session_id
+      && session.session_generation === current.session_generation - 1);
+    if (!predecessor) break;
+    lineage.push(predecessor);
+    current = predecessor;
+  }
+  return lineage;
+}
+
 export interface SessionBindingStoreOptions {
   renameFile?: RenameFile;
   unlinkFile?: UnlinkFile;
@@ -182,6 +199,7 @@ export interface StageRotationCandidateInput {
   successorSessionId: string;
   successorThreadId: string;
   changedAt: string;
+  attachmentToolState?: 'supported' | 'unsupported';
 }
 
 export interface VerifyRotationCandidateInput {
@@ -756,13 +774,15 @@ export class SessionBindingStore {
       && session.runtime_authority_id === input.runtimeAuthorityId
       && session.handoff_status === 'accepted'
       && session.binding_status === 'bound'
-      && session.ownership_status === 'owner'
-      && session.rotation_state === 'active'
-      && session.accepts_new_work);
+      && session.ownership_status === 'owner');
     if (matches.length > 1) {
       fail('SESSION_BINDING_ACCEPTED_OWNER_AMBIGUOUS', 'placement request resolves to multiple active owner sessions');
     }
-    return matches.length === 0 ? null : structuredClone(matches[0]);
+    if (!matches.length) return null;
+    // The placement saga verifies the original acceptance receipt, even
+    // after the same owner lineage has moved on to a new generation.
+    const admission = sessionBindingLineage(result.state.sessions, matches[0]).at(-1);
+    return admission?.session_generation === 1 ? structuredClone(admission) : null;
   }
 
   async transitionOwnerRotation(input: TransitionOwnerRotationInput): Promise<SessionBindingMutationResult> {
@@ -792,10 +812,10 @@ export class SessionBindingStore {
   }
 
   async stageRotationCandidate(input: StageRotationCandidateInput): Promise<SessionBindingMutationResult> {
-    exactKeys(input, [
+    exactKeysWithOptional(input, [
       'rootPath', 'projectId', 'expectedRevision', 'predecessorSessionId', 'successorSessionId',
       'successorThreadId', 'changedAt'
-    ], 'stageRotationCandidate input');
+    ], 'attachmentToolState', 'stageRotationCandidate input');
     return this.#mutate(input, (state) => {
       const predecessor = state.sessions.find((session) => session.session_id === input.predecessorSessionId);
       if (!predecessor || predecessor.ownership_status !== 'owner' || predecessor.rotation_state !== 'checkpointed') {
@@ -806,6 +826,7 @@ export class SessionBindingStore {
       if (existing) {
         if (existing.agent_id === predecessor.agent_id
           && existing.thread_id === input.successorThreadId
+          && (existing.attachment_tool_state ?? 'unsupported') === (input.attachmentToolState ?? 'unsupported')
           && existing.session_generation === generation
           && existing.rotation_state === 'successor_warming'
           && existing.replaces_session_id === predecessor.session_id
@@ -814,13 +835,13 @@ export class SessionBindingStore {
         fail('SESSION_BINDING_CONFLICT', `successor session_id ${input.successorSessionId} already has different evidence`);
       }
       assertLater(input.changedAt, predecessor.updated_at, 'changedAt');
-      const successor: SessionBindingV1 & { attachment_tool_state: 'unsupported' } = {
+      const successor: SessionBindingV1 = {
         session_id: input.successorSessionId,
         agent_id: predecessor.agent_id,
         thread_id: input.successorThreadId,
         session_generation: generation,
         session_kind: 'persistent_agent',
-        attachment_tool_state: 'unsupported',
+        attachment_tool_state: input.attachmentToolState ?? 'unsupported',
         handoff_status: 'pending',
         handoff_turn_id: null,
         accepted_at: null,
