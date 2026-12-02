@@ -5,6 +5,10 @@ import type { OrquestaUiSnapshot, ProjectMapUiSnapshot } from '../contracts/orqu
 import { readRepositorySnapshot } from './repository-reader';
 
 type SkillCatalog = NonNullable<OrquestaUiSnapshot['availableComposerCapabilities']>;
+type SkillCatalogRead = (rootPath: string, projectId: string, agentId: string | null) => Promise<{
+  capabilities: SkillCatalog;
+  threadId?: string;
+}>;
 type FileInventory = Pick<ProjectMapUiSnapshot, 'files' | 'filesSource' | 'filesPartial' | 'testFiles'>;
 
 interface CloseableWatcher {
@@ -24,7 +28,7 @@ export interface RepositoryRuntimeOptions {
     options?: WatchOptions
   ) => CloseableWatcher;
   debounceMs?: number;
-  readAvailableSkills?: (rootPath: string) => Promise<SkillCatalog>;
+  readAvailableSkills?: SkillCatalogRead;
   enrichSkills?: (rootPath: string, catalog: SkillCatalog, signal: AbortSignal) => AsyncIterable<SkillCatalog>;
   readProjectFiles?: (rootPath: string, signal: AbortSignal) => Promise<FileInventory>;
 }
@@ -65,7 +69,7 @@ export class RepositoryRuntime {
   readonly #watchDirectory: NonNullable<RepositoryRuntimeOptions['watchDirectory']>;
   readonly #debounceMs: number;
   readonly #listeners = new Set<(snapshot: OrquestaUiSnapshot) => void>();
-  readonly #readAvailableSkills?: (rootPath: string) => Promise<SkillCatalog>;
+  readonly #readAvailableSkills?: SkillCatalogRead;
   readonly #enrichSkills?: RepositoryRuntimeOptions['enrichSkills'];
   #skillAbort?: AbortController;
   #catalogKey?: string;
@@ -79,6 +83,10 @@ export class RepositoryRuntime {
   readonly #activeRefreshes = new Set<Promise<OrquestaUiSnapshot>>();
   #skills: SkillCatalog | undefined;
   #skillRequest = 0;
+  #catalogAgentId: string | null = null;
+  #catalogConversation: OrquestaUiSnapshot['composerCapabilityConversation'];
+  #catalogThreadId?: string;
+  #mcpRefreshTimer?: ReturnType<typeof setTimeout>;
   readonly #readProjectFiles?: RepositoryRuntimeOptions['readProjectFiles'];
   #inventory: FileInventory | null = null;
   #inventoryWatcher: CloseableWatcher | null = null;
@@ -216,25 +224,52 @@ export class RepositoryRuntime {
     return structuredClone(this.#snapshot);
   }
 
-  async refreshAvailableSkills(connected = true): Promise<void> {
+  scheduleComposerMcpRefresh(threadId: string): void {
+    if (this.#catalogThreadId !== threadId) return;
+    if (this.#catalogConversation && this.#snapshot) {
+      if (this.#catalogConversation.agentId === this.#catalogAgentId) this.#skillRequest += 1;
+      this.#catalogConversation = undefined;
+      this.#snapshot.composerCapabilityConversation = undefined;
+      this.#catalogKey = undefined;
+      this.#emit();
+    }
+    clearTimeout(this.#mcpRefreshTimer);
+    this.#mcpRefreshTimer = setTimeout(() => {
+      this.#mcpRefreshTimer = undefined;
+      if (this.#catalogThreadId === threadId) void this.refreshAvailableSkills();
+    }, this.#debounceMs).unref();
+  }
+
+  async refreshAvailableSkills(connected = true, agentId = this.#catalogAgentId): Promise<void> {
     const request = ++this.#skillRequest;
     if (!this.#readAvailableSkills || !this.#rootPath || !this.#snapshot || this.#snapshot.project.id !== this.#projectId) return;
+    this.#catalogAgentId = agentId;
     const generation = this.#watchGeneration;
     const rootPath = this.#rootPath;
+    const projectId = this.#snapshot.project.id;
     let skills: SkillCatalog | undefined;
+    let threadId: string | undefined;
     try {
-      if (connected) skills = await this.#readAvailableSkills(rootPath);
+      if (connected) {
+        ({ capabilities: skills, threadId } = await this.#readAvailableSkills(rootPath, projectId, agentId));
+      }
     } catch {
       // Continue showing the project when the provider cannot report its skills.
     }
     if (request !== this.#skillRequest || generation !== this.#watchGeneration || rootPath !== this.#rootPath || !this.#snapshot) return;
-    const key = skills && JSON.stringify(skills.map(({ id, kind, name, description, externalAppsReady }) => [id, kind, name, description, externalAppsReady]));
+    const conversation = agentId && threadId ? { agentId, threadId } : undefined;
+    const key = skills && JSON.stringify([conversation,
+      skills.map(({ id, kind, name, description, externalAppsReady, mcpStatus }) =>
+        [id, kind, name, description, externalAppsReady, mcpStatus])]);
     if (skills && key === this.#catalogKey) return;
     this.#skillAbort?.abort();
     this.#skillAbort = undefined;
     this.#catalogKey = key;
     this.#skills = skills;
+    this.#catalogConversation = conversation;
+    this.#catalogThreadId = threadId;
     this.#snapshot.availableComposerCapabilities = skills;
+    this.#snapshot.composerCapabilityConversation = conversation;
     this.#emit();
     if (skills?.length && this.#initialized && this.#enrichSkills) {
       const controller = new AbortController();
@@ -263,6 +298,11 @@ export class RepositoryRuntime {
     this.#skillAbort?.abort();
     this.#skillAbort = undefined;
     this.#catalogKey = undefined;
+    this.#catalogAgentId = null;
+    this.#catalogConversation = undefined;
+    this.#catalogThreadId = undefined;
+    clearTimeout(this.#mcpRefreshTimer);
+    this.#mcpRefreshTimer = undefined;
     this.#skills = undefined;
   }
 
@@ -282,6 +322,7 @@ export class RepositoryRuntime {
       this.#snapshot = next;
       if (this.#inventory) this.#snapshot.projectMap = { activities: [], ...next.projectMap, ...this.#inventory };
       this.#snapshot.availableComposerCapabilities = this.#skills;
+      this.#snapshot.composerCapabilityConversation = this.#catalogConversation;
       this.#emit();
       return structuredClone(this.#snapshot);
     })();

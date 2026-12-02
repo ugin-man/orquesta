@@ -7,6 +7,7 @@ export interface ComposerCapability {
   description: string;
   enabled: true;
   externalAppsReady?: true;
+  mcpStatus?: 'connected' | 'unconfirmed';
   cues?: string[];
 }
 

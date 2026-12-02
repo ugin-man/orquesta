@@ -82,6 +82,37 @@ describe('RepositoryRuntime', () => {
     await expect(readFile(path.join(projectRoot, '.orquesta', 'state', 'desktop-writer.lock'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  test('refreshes MCP evidence only for the requested conversation and hides it while rechecking', async () => {
+    vi.useFakeTimers();
+    const readAvailableSkills = vi.fn(async (_root, _project, agentId) => ({
+      capabilities: [],
+      threadId: agentId ? `thread-${agentId}` : undefined,
+    }));
+    const runtime = new RepositoryRuntime({
+      readSnapshot: async (root, project) => snapshot(project!, root),
+      watchDirectory: () => ({ close() {} }),
+      readAvailableSkills,
+    });
+    try {
+      await runtime.select({ projectId: 'repo-first', rootPath: 'C:\\first' });
+      await runtime.refreshAvailableSkills(true, 'orchestrator');
+      expect(runtime.getSnapshot().composerCapabilityConversation).toEqual({
+        agentId: 'orchestrator', threadId: 'thread-orchestrator',
+      });
+      const count = readAvailableSkills.mock.calls.length;
+      runtime.scheduleComposerMcpRefresh('thread-unrelated');
+      await vi.advanceTimersByTimeAsync(200);
+      expect(readAvailableSkills).toHaveBeenCalledTimes(count);
+      runtime.scheduleComposerMcpRefresh('thread-orchestrator');
+      expect(runtime.getSnapshot().composerCapabilityConversation).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(readAvailableSkills).toHaveBeenCalledTimes(count + 1);
+      expect(runtime.getSnapshot().composerCapabilityConversation?.threadId).toBe('thread-orchestrator');
+    } finally {
+      await runtime.stop();
+    }
+  });
+
   test('does not run legacy migration during ordinary repository selection', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'orquesta-desktop-read-only-'));
     temporaryRepositories.push(root);

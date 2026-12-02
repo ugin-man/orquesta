@@ -156,7 +156,17 @@ export function Composer({
     : state.runtimeModelsLoading ? (locale === 'ja' ? '読込中' : 'Loading') : (locale === 'ja' ? 'モデル' : 'Model');
   const effortLabel = reasoningEffortLabel(state.composerReasoningEffort, locale);
   const catalog = state.snapshot?.availableComposerCapabilities;
-  const matchCapability = useMemo(() => createLucaCapabilityMatcher(catalog ?? []), [catalog]);
+  const catalogConversation = state.snapshot?.composerCapabilityConversation;
+  const composerAgentId = agent?.id;
+  const activationToken = state.runtimeAuthority?.activationToken;
+  const mcpScopeMatches = Boolean(catalogConversation && catalogConversation.agentId === composerAgentId
+    && (!steerMode || catalogConversation.threadId === activity?.threadId));
+  useEffect(() => {
+    if (activationToken && composerAgentId && !transitionLocked) void store.refreshComposerCapabilities();
+  }, [activationToken, composerAgentId, activeTurnKey, transitionLocked, store]);
+  const matchCapability = useMemo(() => createLucaCapabilityMatcher((catalog ?? []).filter(capability =>
+    capability.mcpStatus === undefined || (mcpScopeMatches && capability.mcpStatus === 'connected')
+  )), [catalog, mcpScopeMatches]);
   const suggestedCapability = !selection && canSend && !isComposing ? matchCapability(draftText) : null;
   const suggestionKey = suggestedCapability && agent ? JSON.stringify([projectId, agent.id, suggestedCapability.id]) : null;
   const hasDraft = Boolean(draftText.trim());

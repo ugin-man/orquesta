@@ -669,6 +669,81 @@ test("discovers installed plugins and requires callable connections for external
   await adapter.shutdown({ correlationId: "plugin-catalog-shutdown" });
 });
 
+test("uses only live MCP evidence for the selected thread and exact plugin", async () => {
+  const process = new FakeAppServerProcess();
+  process.on("clientMessage", message => {
+    if (message.method === "thread/start") process.send({
+      method: "mcpServer/startupStatus/updated",
+      params: { threadId: "thread-1", name: "shared-name", status: "ready", error: null, failureReason: null },
+    });
+  });
+  attachSuccessfulServer(process);
+  const calendar = { id: "calendar@market", name: "calendar", installed: true, enabled: true };
+  const collision = { id: "other@market", name: "other", installed: true, enabled: true };
+  let entries = [calendar];
+  let configuredOverride = false;
+  process.on("clientMessage", message => {
+    if (message.method === "plugin/installed") {
+      process.send({ id: message.id, result: { marketplaces: [{ name: "market", plugins: entries }] } });
+    }
+    if (message.method === "plugin/read") {
+      const summary = entries.find(plugin => plugin.name === message.params.pluginName);
+      process.send({ id: message.id, result: { plugin: { summary, apps: [], mcpServers: ["shared-name"] } } });
+    }
+    if (message.method === "config/read") {
+      process.send({ id: message.id, result: { config: {
+        mcp_servers: configuredOverride ? { "shared-name": { enabled: true } } : {},
+      }, origins: {} } });
+    }
+  });
+  const adapter = createAppServerAdapter({ resolveRuntime: () => bundledRuntime(), spawnProcess: () => process });
+  const list = async (threadId = "thread-1", cwd = "C:/repo", includeUnconfirmed = false) => {
+    const result = await adapter.listComposerPlugins({ correlationId: "mcp-preview", cwd, threadId, includeUnconfirmed });
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    return result.plugins.map(({ id, mcpStatus }) => [id, mcpStatus]);
+  };
+  const startup = (threadId, status) => process.send({
+    method: "mcpServer/startupStatus/updated",
+    params: { threadId, name: "shared-name", status, error: null, failureReason: null },
+  });
+  try {
+    await adapter.createThread({ correlationId: "mcp-thread" });
+    await adapter.resumeThread({ correlationId: "mcp-other-thread", threadId: "thread-2" });
+
+    assert.deepEqual(await list(), [[calendar.id, "connected"]], "startup before the thread reply is correlated");
+    assert.deepEqual(await list("thread-2"), []);
+    assert.deepEqual(await list("thread-2", "C:/repo", true), [[calendar.id, "unconfirmed"]]);
+    assert.deepEqual(await list("thread-1", "C:/other"), []);
+
+    entries = [collision];
+    assert.deepEqual(await list(), [], "a ready event can't be reassigned to a different plugin");
+    entries = [calendar, collision];
+    startup("thread-1", "starting");
+    startup("thread-1", "ready");
+    assert.deepEqual(await list(), [], "a shared name alone can't identify the plugin");
+    process.send({ method: "item/completed", params: {
+      threadId: "thread-1", turnId: "turn-1", completedAtMs: 1,
+      item: { type: "mcpToolCall", id: "mcp-item", server: "shared-name", tool: "read", arguments: {}, pluginId: calendar.id, status: "completed" },
+    } });
+    assert.deepEqual(await list(), [[calendar.id, "connected"]]);
+    configuredOverride = true;
+    assert.deepEqual(await list(), [], "project config can override a plugin server");
+    configuredOverride = false;
+
+    startup("thread-1", "failed");
+    assert.deepEqual(await list(), []);
+    entries = [calendar];
+    startup("thread-1", "ready");
+    assert.deepEqual(await list(), [[calendar.id, "connected"]]);
+    process.send({ method: "thread/closed", params: { threadId: "thread-1" } });
+    assert.deepEqual(await list(), []);
+    assert.equal(process.clientMessages.filter(message => message.method === "thread/start").length, 1);
+    assert(!process.clientMessages.some(message => /^(?:mcpServer|config\/mcpServer)/.test(message.method)));
+  } finally {
+    await adapter.shutdown({ correlationId: "mcp-shutdown" });
+  }
+});
+
 test("shutdown completes without resolving or spawning a runtime when never started", async () => {
   let resolveCalls = 0;
   let spawnCalls = 0;

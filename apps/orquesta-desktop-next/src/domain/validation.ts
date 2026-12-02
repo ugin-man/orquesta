@@ -648,6 +648,11 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
     })) : [],
     inspectionRuns: inspections,
     projectMap,
+    composerCapabilityConversation: isRecord(value.composerCapabilityConversation)
+      && nonEmptyText(value.composerCapabilityConversation.agentId, 128)
+      && nonEmptyText(value.composerCapabilityConversation.threadId, 128)
+      ? { agentId: value.composerCapabilityConversation.agentId, threadId: value.composerCapabilityConversation.threadId }
+      : undefined,
     availableComposerCapabilities: Array.isArray(value.availableComposerCapabilities)
       ? value.availableComposerCapabilities.filter(isRecord).flatMap(entry => (
           entry.enabled === true && typeof entry.id === 'string' && /^[a-f0-9]{32}$/u.test(entry.id)
@@ -655,6 +660,9 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
           && nonEmptyText(entry.name, 256) && typeof entry.description === 'string'
             ? [{ id: entry.id, kind: entry.kind, name: entry.name, description: entry.description, enabled: true as const,
               ...(entry.externalAppsReady === true && { externalAppsReady: true as const }),
+              ...(entry.mcpStatus !== undefined && {
+                mcpStatus: entry.mcpStatus === 'connected' ? 'connected' as const : 'unconfirmed' as const,
+              }),
               ...(Array.isArray(entry.cues) && { cues: entry.cues.filter((cue): cue is string => nonEmptyText(cue, 96)) }),
             }] : []
         ))

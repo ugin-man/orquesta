@@ -908,6 +908,7 @@ export class DesktopCodexService {
   private adapterPromise: Promise<CanonicalCodexAdapter> | null = null;
   private unsubscribeAdapter: (() => void) | null = null;
   private readonly listeners = new Set<(notification: DesktopRuntimeNotification) => void>();
+  private readonly composerMcpListeners = new Set<(threadId: string) => void>();
   private readonly approvalListeners = new Set<(approval: RuntimeApprovalRequest) => void>();
   private readonly approvalExpirationListeners = new Set<(threadId: string, turnId: string) => void>();
   private readonly evidenceByThread = new Map<string, RuntimeModelEvidence>();
@@ -1068,6 +1069,11 @@ export class DesktopCodexService {
     return status;
   }
 
+  subscribeComposerMcpChanges(listener: (threadId: string) => void): () => void {
+    this.composerMcpListeners.add(listener);
+    return () => this.composerMcpListeners.delete(listener);
+  }
+
   private emit(notification: DesktopRuntimeNotification): void {
     for (const listener of this.listeners) listener(structuredClone(notification));
   }
@@ -1103,6 +1109,10 @@ export class DesktopCodexService {
           await adapter.subscribeEvents({
             correlationId: 'desktop-runtime-events',
             listener: (event) => {
+              if (event.type === 'composer_mcp_changed' && typeof event.thread_id === 'string') {
+                for (const listener of this.composerMcpListeners) listener(event.thread_id);
+                return;
+              }
               if (event.type === 'provider_connection') {
                 const notification = {
                   kind: 'provider_connection',
@@ -2203,19 +2213,21 @@ export class DesktopCodexService {
     return { text: selection.text, capability: found.input };
   }
 
-  async getComposerCapabilities(rootPath: string) {
+  async getComposerCapabilities(rootPath: string, threadId?: string) {
     const [role, plugins] = await Promise.all([
       this.getRoleCapabilities(rootPath).catch(() => null),
-      this.getComposerPlugins(rootPath),
+      this.getComposerPlugins(rootPath, threadId, undefined, true),
     ]);
     return composerCatalog(rootPath, role?.skills ?? [], plugins).map(entry => entry.capability);
   }
 
-  private async getComposerPlugins(rootPath: string, threadId?: string, matchesPlugin?: (id: string) => boolean): Promise<ComposerPlugin[]> {
+  private async getComposerPlugins(
+    rootPath: string, threadId?: string, matchesPlugin?: (id: string) => boolean, includeUnconfirmed = false,
+  ): Promise<ComposerPlugin[]> {
     try {
       const adapter = await this.adapter();
       const result = await adapter.listComposerPlugins?.({
-        correlationId: 'composer-plugins-' + randomUUID(), cwd: rootPath, threadId, matchesPlugin,
+        correlationId: 'composer-plugins-' + randomUUID(), cwd: rootPath, threadId, matchesPlugin, includeUnconfirmed,
       });
       if (!result?.ok || !Array.isArray(result.plugins)) return [];
       return result.plugins.flatMap(value => {
@@ -2223,7 +2235,10 @@ export class DesktopCodexService {
         if (!plugin || typeof plugin.id !== 'string' || !plugin.id
           || typeof plugin.displayName !== 'string' || !plugin.displayName.trim()
           || typeof plugin.description !== 'string') return [];
+        const mcpStatus = plugin.mcpStatus === 'connected' ? 'connected' : 'unconfirmed';
+        if (plugin.mcpStatus !== undefined && mcpStatus !== 'connected' && !includeUnconfirmed) return [];
         return [{
+          ...(plugin.mcpStatus !== undefined && { mcpStatus }),
           id: plugin.id, displayName: plugin.displayName, description: plugin.description,
           externalAppsReady: plugin.externalAppsReady === true,
         }];
@@ -2738,6 +2753,7 @@ export class DesktopCodexService {
         this.approvalListeners.clear();
         this.approvalExpirationListeners.clear();
         this.listeners.clear();
+        this.composerMcpListeners.clear();
         if (shutdownError) throw shutdownError;
         if (eventDrainError) {
           throw new Error('Desktop runtime event and ledger drain failed', { cause: eventDrainError });
