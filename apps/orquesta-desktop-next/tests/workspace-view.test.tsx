@@ -1,3 +1,4 @@
+import { readComposerSelection } from '../../../packages/local-core/src/shared/composer-capability';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, test, vi } from 'vitest';
@@ -1227,6 +1228,51 @@ describe('Desktop Next work-first shell', () => {
     fireEvent.compositionEnd(draft);
     fireEvent.keyDown(draft, { key: 'Enter', code: 'Enter', keyCode: 13, isComposing: false });
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+  });
+
+  test('applies an available plugin without changing IME text and sends the selection explicitly', async () => {
+    const id = 'a'.repeat(32);
+    const client = withBootstrap(new PreviewDesktopClient(), bootstrap => ({
+      ...bootstrap,
+      snapshot: bootstrap.snapshot && {
+        ...bootstrap.snapshot,
+        availableComposerCapabilities: [{
+          id, kind: 'plugin', name: 'Cloud Calendar', description: 'Schedule meetings',
+          enabled: true, externalAppsReady: true,
+        }],
+      },
+    }));
+    const read = vi.spyOn(client, 'readSnapshot');
+    const send = vi.spyOn(client, 'sendMessage').mockResolvedValue({
+      receipt: { dispatchId: 'dispatch-calendar', threadId: 'thread-calendar', turnId: 'turn-calendar' },
+      dispatchRecovery: null,
+    });
+    render(<App client={client} />);
+    await screen.findByLabelText('Instruction to agent');
+    await waitFor(() => expect(screen.getByLabelText('Instruction to agent')).toBeEnabled());
+    const draft = screen.getByLabelText('Instruction to agent');
+    fireEvent.focus(draft);
+    expect(read).toHaveBeenCalledWith(expect.anything(), { refreshComposerCapabilities: true });
+    fireEvent.change(draft, { target: { value: 'スケッチを描いて' } });
+    expect(screen.queryByLabelText('Suggestion from Luca')).toBeNull();
+    fireEvent.compositionStart(draft);
+    fireEvent.change(draft, { target: { value: 'スケ' } });
+    fireEvent.keyDown(draft, { key: 'Enter', isComposing: true });
+    expect(screen.queryByLabelText('Suggestion from Luca')).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(draft);
+    expect(await screen.findByText(/External app ready/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Use' }));
+    expect(draft).toHaveValue('スケ');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove selected capability' }));
+    expect(draft).toHaveValue('スケ');
+    fireEvent.click(screen.getByRole('button', { name: 'Use' }));
+    fireEvent.change(draft, { target: { value: '来週の予定を確認して' } });
+    fireEvent.keyDown(draft, { key: 'Enter' });
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(readComposerSelection(send.mock.calls[0][1].text)).toMatchObject({
+      kind: 'plugin', id, text: '来週の予定を確認して',
+    });
   });
 
   test('shows legacy project state as preserved migration work instead of a raw bootstrap error', async () => {

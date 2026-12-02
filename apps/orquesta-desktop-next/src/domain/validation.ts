@@ -648,11 +648,17 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
     })) : [],
     inspectionRuns: inspections,
     projectMap,
-    availableSkills: Array.isArray(value.availableSkills) ? value.availableSkills.filter(isRecord).flatMap(skill => (
-      skill.enabled === true && nonEmptyText(skill.id, 256) && nonEmptyText(skill.name, 1_024) && typeof skill.description === 'string'
-        ? [{ id: skill.id, name: skill.name, description: skill.description, enabled: true as const,
-          ...(Array.isArray(skill.cues) && { cues: skill.cues.filter((cue): cue is string => nonEmptyText(cue, 96)) }) }] : []
-    )) : undefined,
+    availableComposerCapabilities: Array.isArray(value.availableComposerCapabilities)
+      ? value.availableComposerCapabilities.filter(isRecord).flatMap(entry => (
+          entry.enabled === true && typeof entry.id === 'string' && /^[a-f0-9]{32}$/u.test(entry.id)
+          && (entry.kind === 'skill' || entry.kind === 'plugin')
+          && nonEmptyText(entry.name, 256) && typeof entry.description === 'string'
+            ? [{ id: entry.id, kind: entry.kind, name: entry.name, description: entry.description, enabled: true as const,
+              ...(entry.externalAppsReady === true && { externalAppsReady: true as const }),
+              ...(Array.isArray(entry.cues) && { cues: entry.cues.filter((cue): cue is string => nonEmptyText(cue, 96)) }),
+            }] : []
+        ))
+      : undefined,
   };
 }
 

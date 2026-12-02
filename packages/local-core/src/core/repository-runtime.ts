@@ -4,7 +4,7 @@ import { isGeneratedDirectoryName } from '@orquesta/project-structure/src/projec
 import type { OrquestaUiSnapshot, ProjectMapUiSnapshot } from '../contracts/orquesta-ui';
 import { readRepositorySnapshot } from './repository-reader';
 
-type SkillCatalog = NonNullable<OrquestaUiSnapshot['availableSkills']>;
+type SkillCatalog = NonNullable<OrquestaUiSnapshot['availableComposerCapabilities']>;
 type FileInventory = Pick<ProjectMapUiSnapshot, 'files' | 'filesSource' | 'filesPartial' | 'testFiles'>;
 
 interface CloseableWatcher {
@@ -228,13 +228,13 @@ export class RepositoryRuntime {
       // Continue showing the project when the provider cannot report its skills.
     }
     if (request !== this.#skillRequest || generation !== this.#watchGeneration || rootPath !== this.#rootPath || !this.#snapshot) return;
-    const key = skills && JSON.stringify(skills.map(({ id, name, description }) => [id, name, description]));
+    const key = skills && JSON.stringify(skills.map(({ id, kind, name, description, externalAppsReady }) => [id, kind, name, description, externalAppsReady]));
     if (skills && key === this.#catalogKey) return;
     this.#skillAbort?.abort();
     this.#skillAbort = undefined;
     this.#catalogKey = key;
     this.#skills = skills;
-    this.#snapshot.availableSkills = skills;
+    this.#snapshot.availableComposerCapabilities = skills;
     this.#emit();
     if (skills?.length && this.#initialized && this.#enrichSkills) {
       const controller = new AbortController();
@@ -248,7 +248,7 @@ export class RepositoryRuntime {
       for await (const enhanced of this.#enrichSkills!(rootPath, catalog, controller.signal)) {
         if (controller.signal.aborted || !this.#snapshot) return;
         this.#skills = enhanced;
-        this.#snapshot.availableSkills = enhanced;
+        this.#snapshot.availableComposerCapabilities = enhanced;
         this.#emit();
       }
     } catch {
@@ -281,7 +281,7 @@ export class RepositoryRuntime {
       if (generation !== this.#watchGeneration) return structuredClone(this.#snapshot ?? current);
       this.#snapshot = next;
       if (this.#inventory) this.#snapshot.projectMap = { activities: [], ...next.projectMap, ...this.#inventory };
-      this.#snapshot.availableSkills = this.#skills;
+      this.#snapshot.availableComposerCapabilities = this.#skills;
       this.#emit();
       return structuredClone(this.#snapshot);
     })();

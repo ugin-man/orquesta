@@ -579,16 +579,28 @@ button svg { width: 15px; height: 15px; stroke-width: 1.7; flex: 0 0 auto; }
 .v5-workspace-shell .ledger-composer-slot { position: relative; min-width: 0; min-height: 0; padding: 10px calc(var(--conversation-balance-inset) + 14px) 12px 14px; border-top: 1px solid #d6d6dc; background: #f5f5f6; }
 .v5-workspace-shell .ledger-composer-slot .composer { position: relative; inset: auto; width: min(100%, var(--conversation-column-width)); min-height: 0; display: grid; gap: 8px; overflow: visible; margin-inline: auto; padding: 0; border: 0; border-radius: 0; box-shadow: none; background: transparent; }
 .v5-workspace-shell .ledger-composer-slot .composer-head { display: none; }
-.v5-workspace-shell .ledger-composer-slot .composer-body { min-height: 108px; display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(64px,auto) 38px; overflow: visible; border: 1px solid #c9c9d2; border-radius: 17px; background: #fff; box-shadow: 0 9px 28px rgba(29,28,57,.08); transition: border-color .18s ease, box-shadow .18s ease; }
+.v5-workspace-shell .ledger-composer-slot .composer-body { min-height: 108px; display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(64px,auto); overflow: visible; border: 1px solid #c9c9d2; border-radius: 17px; background: #fff; box-shadow: 0 9px 28px rgba(29,28,57,.08); transition: border-color .18s ease, box-shadow .18s ease; }
 .v5-workspace-shell .ledger-composer-slot .composer-body:focus-within { border-color: #7977ea; box-shadow: 0 11px 32px rgba(71,70,180,.13); }
 .v5-workspace-shell .ledger-composer-slot .composer.is-drop-active .composer-body { outline: 2px solid #6f6de6; outline-offset: 2px; }
 .v5-workspace-shell .ledger-composer-slot .composer-body textarea { width: 100%; min-height: 64px; max-height: 180px; resize: none; padding: 16px 17px 8px; border: 0; outline: 0; background: transparent; color: #24233a; font-size: 11px; line-height: 1.55; }
 .v5-workspace-shell .ledger-composer-slot .composer-body textarea::placeholder { color: #9a99a8; }
-.v5-workspace-shell .composer-action-row { position: relative; min-width: 0; display: flex; align-items: center; gap: 5px; padding: 0 8px 7px 11px; }
+.v5-workspace-shell .composer-action-row { min-height: 38px; position: relative; min-width: 0; display: flex; align-items: center; gap: 5px; padding: 0 8px 7px 11px; }
 .v5-workspace-shell .luca-scheduling-suggestion { display: flex; align-items: center; gap: 7px; margin: 0 10px 7px; padding: 6px 7px 6px 9px; border: 1px solid #d8d7ee; border-radius: 10px; background: #f8f8ff; color: #555468; font-size: 8px; }
 .v5-workspace-shell .luca-scheduling-suggestion > svg { width: 13px; color: #6665dc; }
 .v5-workspace-shell .luca-scheduling-suggestion > span { flex: 1; min-width: 0; }
 .v5-workspace-shell .luca-scheduling-suggestion > span b { margin-right: 6px; color: #5554dc; }
+.v5-workspace-shell .luca-scheduling-suggestion small { display: block; margin-top: 3px; font-size: inherit; }
+.v5-workspace-shell .composer-selected-capability {
+  display: flex; align-items: center; gap: 6px; width: fit-content; max-width: calc(100% - 20px);
+  margin: 0 10px 6px; padding: 2px 4px 2px 8px; border-radius: 8px;
+  background: color-mix(in srgb, currentColor 8%, transparent); font-size: 10px;
+}
+.v5-workspace-shell .composer-selected-capability span { overflow-wrap: anywhere; }
+.v5-workspace-shell .composer-selected-capability button {
+  display: grid; place-items: center; width: 24px; height: 24px; border: 0; border-radius: 6px;
+  background: transparent; color: inherit; cursor: pointer;
+}
+.v5-workspace-shell .composer-selected-capability svg { width: 12px; height: 12px; }
 .v5-workspace-shell .luca-scheduling-suggestion button { min-height: 24px; padding: 0 8px; border: 0; border-radius: 7px; background: #e9e9fb; color: #4544c8; font: 750 7px/1 var(--sans); }
 .v5-workspace-shell .luca-scheduling-suggestion .luca-scheduling-dismiss { width: 24px; padding: 0; background: transparent; color: #858497; }
 .v5-workspace-shell .luca-scheduling-suggestion .luca-scheduling-dismiss svg { width: 11px; }

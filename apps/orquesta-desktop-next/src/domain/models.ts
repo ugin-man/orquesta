@@ -1,3 +1,4 @@
+import type { ComposerCapability } from '../../../../packages/local-core/src/shared/composer-capability';
 export type RuntimeLifecycle = 'Stopped' | 'Starting' | 'Ready' | 'Stopping' | 'Failed';
 
 export interface RendererAuthority {
@@ -123,14 +124,6 @@ export interface AgentSummary {
   history: AgentHistoryItem[];
 }
 
-export interface EnabledSkillCapability {
-  id: string;
-  name: string;
-  description: string;
-  enabled: true;
-  cues?: string[];
-}
-
 export interface ProjectParticipantSummary {
   id: string;
   displayName: string;
@@ -230,7 +223,7 @@ export interface InspectionRun {
 }
 
 export interface WorkspaceSnapshot {
-  availableSkills?: EnabledSkillCapability[];
+  availableComposerCapabilities?: ComposerCapability[];
   project: ProjectSummary & {
     summary: string;
     nextMilestone: string | null;

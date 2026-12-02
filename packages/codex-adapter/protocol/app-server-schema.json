@@ -17,6 +17,21 @@
       "params_required": [],
       "response_required": ["data"]
     },
+    "plugin/installed": {
+      "required": ["id", "method", "params"],
+      "params_required": [],
+      "response_required": ["marketplaces"]
+    },
+    "plugin/read": {
+      "required": ["id", "method", "params"],
+      "params_required": ["pluginName"],
+      "response_required": ["plugin"]
+    },
+    "app/installed": {
+      "required": ["id", "method", "params"],
+      "params_required": [],
+      "response_required": ["apps"]
+    },
     "config/read": {
       "required": ["id", "method", "params"],
       "params_required": [],

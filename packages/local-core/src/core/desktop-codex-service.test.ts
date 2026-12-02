@@ -1,3 +1,4 @@
+import { selectComposerCapability } from '../shared/composer-capability';
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -196,6 +197,43 @@ test('a human skill mention uses the project catalog on both send and steer', as
     await service.steerTurn({ ...source, ...turn, correlationId: 'unknown-steer', text: '$unknown Review.' });
     expect(vi.mocked(adapter.steerTurn).mock.lastCall?.[0].input).toEqual([expect.objectContaining({ type: 'text' })]);
     expect(adapter.runtimeInfo).toHaveBeenCalledWith(expect.objectContaining({ cwd: source.rootPath, includeToolConfiguration: true }));
+  } finally {
+    await service.shutdown();
+  }
+});
+
+test('a composer selection emits a native plugin mention on send and steer and fails closed when disabled', async () => {
+  const { adapter } = createAdapterDouble();
+  const plugin = { id: 'calendar@local', name: 'calendar', displayName: 'Cloud Calendar',
+    description: 'Check calendar availability', externalAppsReady: true };
+  const listPlugins = vi.fn(async () => ({ ok: true, plugins: [plugin] }));
+  adapter.listComposerPlugins = listPlugins;
+  const service = new DesktopCodexService({ adapter, messageLedger: null });
+  try {
+    const source = { projectId: 'repo-1', rootPath: process.cwd(), targetAgentId: 'frontend' };
+    const [capability] = await service.getComposerCapabilities(source.rootPath);
+    expect(capability).toMatchObject({ kind: 'plugin', name: plugin.displayName, externalAppsReady: true });
+    const text = selectComposerCapability('来週の予定を確認して', capability);
+    const send = { ...source, threadId: null, requestedModel: null, recommendedModel: null, attachments: [],
+      humanSkillMentions: true, text };
+    const turn = await service.sendMessage({ ...send, correlationId: 'plugin-send' });
+    const mention = { type: 'mention', name: 'Cloud Calendar', path: 'plugin://calendar@local' };
+    expect(vi.mocked(adapter.startTurn).mock.lastCall?.[0].input).toEqual([
+      expect.objectContaining({ type: 'text', text: expect.stringContaining('来週の予定を確認して') }), mention,
+    ]);
+    expect(JSON.stringify(vi.mocked(adapter.startTurn).mock.lastCall?.[0].input)).not.toContain('orquesta-capability');
+    const steer = { ...source, ...turn, text };
+    await service.steerTurn({ ...steer, correlationId: 'plugin-steer' });
+    expect(vi.mocked(adapter.steerTurn).mock.lastCall?.[0].input).toContainEqual(mention);
+    expect(listPlugins).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: source.rootPath, threadId: turn.threadId }));
+
+    listPlugins.mockResolvedValue({ ok: true, plugins: [] });
+    await expect(service.sendMessage({ ...send, correlationId: 'disabled-plugin-send' })).rejects
+      .toMatchObject({ code: 'COMPOSER_CAPABILITY_UNAVAILABLE', details: { terminalOutcome: 'failed' } });
+    await expect(service.steerTurn({ ...steer, correlationId: 'disabled-plugin-steer' })).rejects
+      .toMatchObject({ code: 'COMPOSER_CAPABILITY_UNAVAILABLE' });
+    expect(adapter.startTurn).toHaveBeenCalledTimes(1);
+    expect(adapter.steerTurn).toHaveBeenCalledTimes(1);
   } finally {
     await service.shutdown();
   }
