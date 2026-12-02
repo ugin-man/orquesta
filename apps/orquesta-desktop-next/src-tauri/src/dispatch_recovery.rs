@@ -50,6 +50,16 @@ pub struct DispatchRecoveryRecord {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub receipt: Option<DispatchReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<DispatchResumeInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DispatchResumeInput {
+    pub fingerprint: DispatchFingerprintInput,
+    pub thread_id: Option<String>,
+    pub thread_title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,7 +87,7 @@ struct DispatchRecoveryDocument {
 impl Default for DispatchRecoveryDocument {
     fn default() -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             current: None,
             last_resolution: None,
             records: BTreeMap::new(),
@@ -120,7 +130,7 @@ impl From<&DispatchRecoveryRecord> for DispatchRecoveryStatus {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchFingerprintInput {
     pub runtime_project_id: String,
@@ -161,15 +171,15 @@ impl DispatchRecoveryStore {
         materialize_sentinel(&path, &DispatchRecoveryDocument::default())?;
         let mut document: DispatchRecoveryDocument =
             load_primary_or_backup(&path, "dispatch_recovery_identity_uncertain")?;
-        let migrated = document.schema_version == 1;
-        if !matches!(document.schema_version, 1 | 2) {
+        let migrated = document.schema_version != 3;
+        if !matches!(document.schema_version, 1 | 2 | 3) {
             return Err(AppError::new(
                 "dispatch_recovery_schema_unsupported",
                 "Dispatch recovery was written by a newer Desktop Next",
             )
             .outcome_unknown(true));
         }
-        if migrated {
+        if document.schema_version == 1 {
             if let Some(record) = document.current.take() {
                 document.records.insert(record.project_id.clone(), record);
             }
@@ -178,13 +188,30 @@ impl DispatchRecoveryStore {
                     .resolutions
                     .insert(resolution.message_id.clone(), resolution);
             }
-            document.schema_version = 2;
         } else if document.current.is_some() || document.last_resolution.is_some() {
             return Err(AppError::new(
                 "dispatch_recovery_corrupt",
                 "Recovery contains legacy fields in the current schema",
             )
             .outcome_unknown(true));
+        }
+        if migrated {
+            let records = std::mem::take(&mut document.records);
+            for (project_id, record) in records {
+                if project_id != record.project_id
+                    || document
+                        .records
+                        .insert(record.message_id.clone(), record)
+                        .is_some()
+                {
+                    return Err(AppError::new(
+                        "dispatch_recovery_corrupt",
+                        "Legacy recovery identity is inconsistent",
+                    )
+                    .outcome_unknown(true));
+                }
+            }
+            document.schema_version = 3;
         }
         validate_document(&document)?;
         let store = Self { path, document };
@@ -195,9 +222,8 @@ impl DispatchRecoveryStore {
     }
 
     pub fn status_for_project(&self, project_id: &str) -> Option<DispatchRecoveryStatus> {
-        self.document
-            .records
-            .get(project_id)
+        self.current_private_for_project(project_id)
+            .as_ref()
             .map(DispatchRecoveryStatus::from)
     }
 
@@ -208,21 +234,34 @@ impl DispatchRecoveryStore {
     }
 
     pub fn current_private_for_project(&self, project_id: &str) -> Option<DispatchRecoveryRecord> {
-        self.document.records.get(project_id).cloned()
-    }
-
-    pub fn current_private_for_message(&self, message_id: &str) -> Option<DispatchRecoveryRecord> {
         self.document
             .records
             .values()
-            .find(|record| record.message_id == message_id)
+            .filter(|record| record.project_id == project_id)
+            .max_by(|left, right| {
+                (
+                    left.phase != DispatchPhase::Accepted,
+                    left.updated_at_ms,
+                    &left.message_id,
+                )
+                    .cmp(&(
+                        right.phase != DispatchPhase::Accepted,
+                        right.updated_at_ms,
+                        &right.message_id,
+                    ))
+            })
             .cloned()
+    }
+
+    pub fn current_private_for_message(&self, message_id: &str) -> Option<DispatchRecoveryRecord> {
+        self.document.records.get(message_id).cloned()
     }
 
     pub fn all_private(&self) -> Vec<DispatchRecoveryRecord> {
         self.document.records.values().cloned().collect()
     }
 
+    #[cfg(test)]
     pub fn prepare(
         &mut self,
         proposed_message_id: &str,
@@ -230,10 +269,63 @@ impl DispatchRecoveryStore {
         fingerprint: &DispatchFingerprintInput,
         attachment_handles: Vec<String>,
     ) -> AppResult<DispatchPreparation> {
+        self.prepare_record(
+            proposed_message_id,
+            project_id,
+            fingerprint,
+            attachment_handles,
+            None,
+        )
+    }
+
+    pub fn prepare_resumable(
+        &mut self,
+        proposed_message_id: &str,
+        project_id: &str,
+        input: DispatchResumeInput,
+        attachment_handles: Vec<String>,
+    ) -> AppResult<DispatchPreparation> {
+        self.prepare_record(
+            proposed_message_id,
+            project_id,
+            &input.fingerprint,
+            attachment_handles,
+            Some(input.clone()),
+        )
+    }
+
+    fn prepare_record(
+        &mut self,
+        proposed_message_id: &str,
+        project_id: &str,
+        fingerprint: &DispatchFingerprintInput,
+        attachment_handles: Vec<String>,
+        resume: Option<DispatchResumeInput>,
+    ) -> AppResult<DispatchPreparation> {
         bounded_id(proposed_message_id, "messageId")?;
         bounded_id(project_id, "projectId")?;
         let action_fingerprint = action_fingerprint_v1(fingerprint)?;
-        if let Some(current) = self.document.records.get(project_id) {
+        if self
+            .document
+            .records
+            .get(proposed_message_id)
+            .is_some_and(|record| record.project_id != project_id)
+        {
+            return Err(AppError::new(
+                "dispatch_recovery_corrupt",
+                "Message ID is already owned by another project",
+            )
+            .outcome_unknown(true));
+        }
+        let unresolved = self.document.records.values().find(|record| {
+            record.project_id == project_id && record.phase != DispatchPhase::Accepted
+        });
+        if let Some(current) = self
+            .document
+            .records
+            .get(proposed_message_id)
+            .or(unresolved)
+        {
             if current.action_fingerprint != action_fingerprint
                 || current.project_id != project_id
                 || current.runtime_project_id != fingerprint.runtime_project_id
@@ -270,10 +362,12 @@ impl DispatchRecoveryStore {
             created_at_ms: now,
             updated_at_ms: now,
             receipt: None,
+            resume,
         };
         validate_record(&record)?;
         let mut next = self.document.clone();
-        next.records.insert(project_id.to_owned(), record.clone());
+        next.records
+            .insert(record.message_id.clone(), record.clone());
         self.persist_document(&next)?;
         self.document = next;
         Ok(DispatchPreparation::Created(record))
@@ -308,22 +402,12 @@ impl DispatchRecoveryStore {
         receipt: Option<DispatchReceipt>,
     ) -> AppResult<DispatchRecoveryStatus> {
         let mut next = self.document.clone();
-        let project_id = next
-            .records
-            .iter()
-            .find_map(|(project_id, record)| {
-                (record.message_id == message_id).then(|| project_id.clone())
-            })
-            .ok_or_else(|| {
-                AppError::new(
-                    "dispatch_recovery_not_found",
-                    "No unresolved dispatch exists",
-                )
-            })?;
-        let current = next
-            .records
-            .get_mut(&project_id)
-            .expect("located recovery remains present");
+        let current = next.records.get_mut(message_id).ok_or_else(|| {
+            AppError::new(
+                "dispatch_recovery_not_found",
+                "No unresolved dispatch exists",
+            )
+        })?;
         if let (Some(current_receipt), Some(next_receipt)) = (&current.receipt, &receipt) {
             if current_receipt != next_receipt {
                 return Err(AppError::new(
@@ -364,6 +448,12 @@ impl DispatchRecoveryStore {
         }
         current.phase = phase;
         current.updated_at_ms = now_ms();
+        if matches!(
+            phase,
+            DispatchPhase::Accepted | DispatchPhase::CleanupPending
+        ) {
+            current.resume = None;
+        }
         if receipt.is_some() {
             current.receipt = receipt;
         }
@@ -409,39 +499,26 @@ impl DispatchRecoveryStore {
         phase_error_code: &str,
         phase_error_message: &str,
     ) -> AppResult<Option<DispatchRecoveryStatus>> {
-        let current_project = self
-            .document
-            .records
-            .iter()
-            .find_map(|(project_id, record)| {
-                (record.message_id == message_id).then(|| project_id.clone())
-            });
-        if current_project.is_none()
-            && self
+        let Some(current) = self.document.records.get(message_id) else {
+            if self
                 .document
                 .resolutions
                 .get(message_id)
                 .is_some_and(|item| item.decision == decision)
-        {
-            return Ok(None);
-        }
-        let Some(project_id) = current_project else {
+            {
+                return Ok(None);
+            }
             return Err(AppError::new(
                 "dispatch_recovery_resolution_mismatch",
                 "Recovery was already resolved with a different message or decision",
             )
             .outcome_unknown(true));
         };
-        if self
-            .document
-            .records
-            .get(&project_id)
-            .is_some_and(|record| record.phase != required_phase)
-        {
+        if current.phase != required_phase {
             return Err(AppError::new(phase_error_code, phase_error_message).outcome_unknown(true));
         }
         let mut next = self.document.clone();
-        next.records.remove(&project_id);
+        next.records.remove(message_id);
         next.resolutions.insert(
             message_id.to_owned(),
             ResolutionTombstone {
@@ -488,7 +565,7 @@ impl DispatchRecoveryStore {
 }
 
 fn validate_document(document: &DispatchRecoveryDocument) -> AppResult<()> {
-    if document.schema_version != 2
+    if document.schema_version != 3
         || document.current.is_some()
         || document.last_resolution.is_some()
         || document.records.len() > MAX_RECOVERY_RECORDS
@@ -502,9 +579,9 @@ fn validate_document(document: &DispatchRecoveryDocument) -> AppResult<()> {
     }
     let mut message_ids = BTreeSet::new();
     let mut attachment_handles = BTreeSet::new();
-    for (project_id, record) in &document.records {
+    for (message_id, record) in &document.records {
         validate_record(record)?;
-        if project_id != &record.project_id || !message_ids.insert(record.message_id.clone()) {
+        if message_id != &record.message_id || !message_ids.insert(record.message_id.clone()) {
             return Err(AppError::new(
                 "dispatch_recovery_corrupt",
                 "Recovery identity is inconsistent",
@@ -681,6 +758,21 @@ fn validate_record(record: &DispatchRecoveryRecord) -> AppResult<()> {
     bounded_id(&record.project_id, "projectId")?;
     bounded_id(&record.runtime_project_id, "runtimeProjectId")?;
     bounded_id(&record.target_agent_id, "targetAgentId")?;
+    if let Some(resume) = &record.resume {
+        if action_fingerprint_v1(&resume.fingerprint)? != record.action_fingerprint
+            || resume.fingerprint.runtime_project_id != record.runtime_project_id
+            || resume.fingerprint.target_agent_id != record.target_agent_id
+            || resume.fingerprint.ordered_attachment_content_sha256
+                != record.ordered_attachment_sha256
+            || resume.fingerprint.selected_context_ids.len() != record.selected_context_count
+        {
+            return Err(AppError::new(
+                "dispatch_recovery_corrupt",
+                "Replay input does not match the durable dispatch identity",
+            )
+            .outcome_unknown(true));
+        }
+    }
     match (&record.phase, &record.receipt) {
         (DispatchPhase::Prepared, None) => {}
         (DispatchPhase::Prepared, Some(_)) => {
@@ -795,6 +887,7 @@ mod tests {
             created_at_ms: 1,
             updated_at_ms: 1,
             receipt,
+            resume: None,
         }
     }
 
@@ -950,6 +1043,84 @@ mod tests {
     }
 
     #[test]
+    fn saved_follow_up_survives_restart_while_predecessor_owns_attachments() {
+        let path = temp_recovery_path("saved-follow-up");
+        let mut store = DispatchRecoveryStore::open(path.clone()).unwrap();
+        let mut first = fingerprint("runtime-a", "First turn");
+        first.ordered_attachment_content_sha256 = vec!["a".repeat(64)];
+        let attachment = "11111111-1111-4111-8111-111111111111".to_owned();
+        store
+            .prepare("old", "project-a", &first, vec![attachment.clone()])
+            .unwrap();
+        store
+            .mark_accepted(
+                "old",
+                DispatchReceipt {
+                    thread_id: Some("old-thread".into()),
+                    turn_id: Some("old-turn".into()),
+                },
+            )
+            .unwrap();
+        store
+            .prepare_resumable(
+                "waiting",
+                "project-a",
+                DispatchResumeInput {
+                    fingerprint: fingerprint("runtime-a", "Keep the original input."),
+                    thread_id: Some("old-thread".into()),
+                    thread_title: None,
+                },
+                vec![],
+            )
+            .unwrap();
+        drop(store);
+        let mut reopened = DispatchRecoveryStore::open(path.clone()).unwrap();
+        let saved = reopened.current_private_for_project("project-a").unwrap();
+        assert_eq!(saved.message_id, "waiting");
+        assert_eq!(
+            saved.resume.as_ref().unwrap().fingerprint.text,
+            "Keep the original input."
+        );
+        assert!(serde_json::to_value(DispatchRecoveryStatus::from(&saved))
+            .unwrap()
+            .get("resume")
+            .is_none());
+        assert_eq!(
+            reopened
+                .current_private_for_message("old")
+                .unwrap()
+                .attachment_handles,
+            vec![attachment]
+        );
+        reopened.mark_cleanup_pending("old").unwrap();
+        reopened
+            .clear_after_cleanup("old", "exact_terminal_completed")
+            .unwrap();
+        assert_eq!(
+            reopened
+                .current_private_for_project("project-a")
+                .unwrap()
+                .message_id,
+            "waiting"
+        );
+        reopened
+            .mark_accepted(
+                "waiting",
+                DispatchReceipt {
+                    thread_id: Some("successor".into()),
+                    turn_id: Some("new-turn".into()),
+                },
+            )
+            .unwrap();
+        assert!(reopened
+            .current_private_for_message("waiting")
+            .unwrap()
+            .resume
+            .is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn duplicate_message_and_attachment_ownership_is_rejected_before_persist() {
         let path = temp_recovery_path("unique-ownership");
         let mut store = DispatchRecoveryStore::open(path.clone()).expect("open store");
@@ -1057,7 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_single_record_document_migrates_once_to_project_index() {
+    fn legacy_single_record_document_migrates_once_to_message_index() {
         let path = temp_recovery_path("v1-migration");
         let mut seed = DispatchRecoveryStore::open(path.clone()).expect("open seed");
         seed.prepare(
@@ -1086,7 +1257,7 @@ mod tests {
         let migrated = DispatchRecoveryStore::open(path.clone()).expect("migrate v1");
         assert!(migrated.status_for_project("legacy-project").is_some());
         drop(migrated);
-        DispatchRecoveryStore::open(path.clone()).expect("reopen migrated v2");
+        DispatchRecoveryStore::open(path.clone()).expect("reopen migrated document");
         let _ = std::fs::remove_dir_all(path.parent().expect("test root"));
     }
 

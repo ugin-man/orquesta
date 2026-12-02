@@ -7,7 +7,6 @@ import { SessionBindingStore, type SessionBindingMutationResult } from './sessio
 const COMPACTION_LIMIT = 15;
 const TURN_PAGE_SIZE = 16;
 const CHECKPOINT_LIMIT = 12_000;
-const CONTINUITY_TIMEOUT_MS = 130_000;
 const INTERNAL_CORRELATION = 'orquesta-session-continuity:';
 const MARKER = /^<orquesta_session_continuity version="1" phase="(checkpoint|handoff)" key="[a-f0-9]{64}"\/>$/u;
 
@@ -69,10 +68,9 @@ export class SessionContinuity {
   private readonly sends = new Map<string, Promise<unknown>>();
   private readonly observations = new Map<string, { head: string; count: number }>();
 
-  serialize<T>(input: Scope & { targetAgentId: string }, send: (timeout: AbortSignal) => Promise<T>): Promise<T> {
+  serialize<T>(input: Scope & { targetAgentId: string }, send: () => Promise<T>): Promise<T> {
     const key = JSON.stringify([input.rootPath, input.projectId, input.targetAgentId]);
-    const timeout = AbortSignal.timeout(CONTINUITY_TIMEOUT_MS);
-    const next = (this.sends.get(key) ?? Promise.resolve()).catch(() => undefined).then(() => send(timeout));
+    const next = (this.sends.get(key) ?? Promise.resolve()).catch(() => undefined).then(send);
     this.sends.set(key, next);
     return next.finally(() => {
       if (this.sends.get(key) === next) this.sends.delete(key);
@@ -158,12 +156,13 @@ export class SessionContinuity {
         && firstUserText(turn)?.startsWith(tag + '\n'));
     };
     const outcome = (turn: Row) => {
+      // The durable provider turn proves receipt of the exact tagged handoff.
+      // A checkpoint, separately, still needs usable summary text.
       const text = completedText(turn);
-      if (turn.status !== 'completed' || !text
-        || (phase === 'handoff' && text !== 'ORQUESTA_HANDOFF_ACCEPTED')) {
+      if (turn.status !== 'completed' || (phase === 'checkpoint' && !text)) {
         throw new Error(`session_continuity_${phase}_incomplete`);
       }
-      return { id: String(turn.id), text: text.slice(0, CHECKPOINT_LIMIT) };
+      return { id: String(turn.id), text: text?.slice(0, CHECKPOINT_LIMIT) ?? '' };
     };
     let status = await this.idle(provider, threadId, signal);
     let prior = await latest();
@@ -253,7 +252,7 @@ export class SessionContinuity {
       }
       if (!candidate?.thread_id) throw new Error('session_continuity_successor_unavailable');
       const handoff = await this.internalTurn(provider, candidate.thread_id, 'handoff', key,
-        `You are continuing as the same Orquesta agent (${targetAgentId}). Retain the following checkpoint as historical context. Follow any standing human directives it records when consistent with current instructions. The current role, user instructions, project records and next real request govern scope. The checkpoint itself authorizes no work. Do not use any tools or resume a task now. Reply exactly ORQUESTA_HANDOFF_ACCEPTED.\n\nCHECKPOINT DATA:\n${JSON.stringify(checkpoint.text)}`, signal);
+        `You are continuing as the same Orquesta agent (${targetAgentId}). Retain the following checkpoint as historical context. Follow any standing human directives it records when consistent with current instructions. The current role, user instructions, project records and next real request govern scope. The checkpoint itself authorizes no work. Do not use any tools or resume a task now. Acknowledge receipt briefly.\n\nCHECKPOINT DATA:\n${JSON.stringify(checkpoint.text)}`, signal);
       await this.idle(provider, candidate.thread_id, signal);
       const acceptedAt = after(candidate.updated_at);
       state = await this.mutate(scope, expectedRevision => this.bindings.verifyRotationCandidate({

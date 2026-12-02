@@ -2,7 +2,7 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test, vi } from 'vitest';
-import { DesktopCodexService, type CanonicalCodexAdapter } from './desktop-codex-service';
+import { DesktopCodexService, dispatchActionFingerprintForSend, type CanonicalCodexAdapter } from './desktop-codex-service';
 import { MessageLedger } from './message-ledger-v2';
 import { establishRuntimeBinding } from './runtime-binding-store';
 import { SessionBindingResolver } from './session-binding-resolver';
@@ -61,7 +61,7 @@ test('drains the fifteenth compaction, recovers a lost handoff receipt, and keep
       turns.get(threadId)!.unshift({ id, status: 'completed', items: [
         { id: id + '-user', type: 'userMessage', content: [{ type: 'text', text: prompt }] },
         { id: id + '-agent', type: 'agentMessage', phase: 'final_answer',
-          text: checkpoint ? 'Keep the standing instruction and finish the existing work.' : handoff ? 'ORQUESTA_HANDOFF_ACCEPTED' : prompt }
+          text: checkpoint ? 'Keep the standing instruction and finish the existing work.' : handoff ? '引き継ぎを確認しました。' : prompt }
       ] });
       listener?.({ type: 'turn_completed', correlation_id: correlationId, thread_id: threadId, turn_id: id, status: 'completed' });
       if (handoff && loseHandoffReply) {
@@ -95,9 +95,20 @@ test('drains the fifteenth compaction, recovers a lost handoff receipt, and keep
     turns.get('predecessor')!.unshift({ id: 'last-in-flight', status: 'inProgress',
       items: [{ type: 'contextCompaction', id: 'compact-14' }] });
     const pending = send('interrupted-admission');
-    const rejected = expect(pending).rejects.toMatchObject({ code: 'session_continuity_unavailable' });
+    const stopped = expect(pending).rejects.toMatchObject({ outcomeUnknown: true });
     await vi.waitFor(() => expect(busyObserved).toBe(true));
     expect(starts).toHaveLength(1);
+    const fingerprint = await dispatchActionFingerprintForSend({ ...scope, targetAgentId, correlationId: 'interrupted-admission',
+      threadId: 'predecessor', text: 'interrupted-admission', attachments: [], requestedModel: null, recommendedModel: null });
+    await expect(service.reconcileDispatch({ ...scope, messageId: 'interrupted-admission', actionFingerprint: fingerprint }))
+      .rejects.toMatchObject({ outcomeUnknown: true });
+    await service.shutdown();
+    await stopped;
+    expect(await ledger.read({ rootPath, messageId: 'interrupted-admission' })).toBeNull();
+    service = createService();
+    busyObserved = false;
+    const rejected = expect(send('interrupted-admission')).rejects.toMatchObject({ outcomeUnknown: true });
+    await vi.waitFor(() => expect(busyObserved).toBe(true));
     turns.get('predecessor')![0].status = 'completed';
     busy = false;
     await rejected;
@@ -106,6 +117,8 @@ test('drains the fifteenth compaction, recovers a lost handoff receipt, and keep
     await service.shutdown();
     service = createService();
     expect((await roles.resolveDispatchSession(rootPath, scope.projectId, targetAgentId)).threadId).toBe('predecessor');
+    await expect(service.reconcileDispatch({ ...scope, messageId: 'interrupted-admission', actionFingerprint: fingerprint }))
+      .rejects.toMatchObject({ details: { deliveryNotStarted: true } });
     const [a, b] = await Promise.all([send('interrupted-admission'), send('user-two')]);
     expect([a.threadId, b.threadId]).toEqual(['successor-1', 'successor-1']);
     expect(a.turnId).not.toBe(b.turnId);
@@ -124,11 +137,29 @@ test('drains the fifteenth compaction, recovers a lost handoff receipt, and keep
       targetAgentId, limit: 30, generations });
     expect(earlier.items).toContainEqual(expect.objectContaining({ text: 'Earlier answer' }));
     expect(earlier.items).toContainEqual(expect.objectContaining({ kind: 'session_boundary' }));
-    expect(history.items).not.toContainEqual(expect.objectContaining({ text: 'ORQUESTA_HANDOFF_ACCEPTED' }));
+    expect(history.items).not.toContainEqual(expect.objectContaining({ text: '引き継ぎを確認しました。' }));
 
     await service.shutdown();
     service = createService();
     expect((await send('interrupted-admission')).turnId).toBe(a.turnId);
+    expect(starts).toHaveLength(5);
+    // The provider may have persisted the client ID before Core recorded
+    // acceptance. A different user's item on the same thread proves nothing.
+    const ambiguous = {
+      ...scope, targetAgentId, messageId: 'lost-provider-response', correlationId: 'prior-runtime',
+      threadId: 'successor-1', text: 'Run once.', attachments: [], requestedModel: null, recommendedModel: null
+    };
+    const actionFingerprint = await dispatchActionFingerprintForSend(ambiguous);
+    const facts = { ...ambiguous, actionFingerprint, turnId: null };
+    await ledger.record({ ...facts, state: 'queued', threadId: null });
+    await ledger.record({ ...facts, state: 'thread_ready' });
+    await ledger.record({ ...facts, state: 'turn_starting' });
+    await expect(service.reconcileDispatch({ ...scope, messageId: ambiguous.messageId, actionFingerprint }))
+      .rejects.toMatchObject({ outcomeUnknown: true });
+    turns.get('successor-1')!.unshift({ id: 'provider-turn-before-crash', status: 'completed', items: [
+      { id: 'matching-user', type: 'userMessage', clientId: ambiguous.messageId, content: [{ type: 'text', text: ambiguous.text }] }
+    ] });
+    expect(await service.sendMessage(ambiguous)).toMatchObject({ turnId: 'provider-turn-before-crash' });
     expect(starts).toHaveLength(5);
   } finally {
     await service.shutdown();
