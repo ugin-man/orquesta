@@ -1114,12 +1114,13 @@ function createAppServerAdapter({
       }
     ),
 
-    steerTurn: ({ correlationId, threadId, turnId, input }) => run(
+    steerTurn: ({ correlationId, threadId, turnId, input, additionalContext }) => run(
       "steerTurn",
       correlationId,
       async () => {
         await ensureInitialized();
-        const params = { expectedTurnId: turnId, input, threadId };
+        const params = { expectedTurnId: turnId, input, threadId,
+          ...(additionalContext && { additionalContext }) };
         validateRequest("turn/steer", params);
         const result = await transport.request("turn/steer", params);
         validateResponse("turn/steer", result);

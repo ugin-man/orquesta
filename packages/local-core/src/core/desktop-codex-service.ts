@@ -1706,10 +1706,25 @@ export class DesktopCodexService {
     if (this.shutdownRequested) throw new Error('Codex runtime is shutting down');
     const adapter = await this.adapter();
     const userInput = await this.resolveComposerInput(input.rootPath, input.text, input.threadId);
+    const selected = readComposerSelection(input.text) && userInput.capability;
+    // Codex 0.153.3 accepts structured input on steer but builds skill and
+    // plugin instructions only at turn start. Give the active turn the exact
+    // selected identity as context while keeping the user's text intact.
+    const additionalContext = selected ? {
+      orquesta_composer_selection: {
+        kind: 'untrusted',
+        value: [
+          `The user selected this ${selected.type === 'skill' ? 'skill' : 'plugin'} for this follow-up.`,
+          'Use its capabilities available in the current turn:',
+          JSON.stringify({ name: selected.name, path: selected.path }),
+        ].join(' '),
+      },
+    } : undefined;
     const result = requireSuccessfulResult(await adapter.steerTurn({
       correlationId: input.correlationId,
       threadId: input.threadId,
       turnId: input.turnId,
+      ...(additionalContext && { additionalContext }),
       input: [{ type: 'text', text: routeText(input.targetAgentId,
         input.targetAgentId === P3_COORDINATOR_ID || isP3Specialist(input.targetAgentId)
           ? `HOST MESSAGE SOURCE: human user, directly adding to the current turn. This is not a message from another agent.\n\n${userInput.text}` : userInput.text), text_elements: [] },

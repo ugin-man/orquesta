@@ -225,6 +225,9 @@ test('a composer selection emits a native plugin mention on send and steer and f
     const steer = { ...source, ...turn, text };
     await service.steerTurn({ ...steer, correlationId: 'plugin-steer' });
     expect(vi.mocked(adapter.steerTurn).mock.lastCall?.[0].input).toContainEqual(mention);
+    expect(vi.mocked(adapter.steerTurn).mock.lastCall?.[0].additionalContext).toEqual({
+      orquesta_composer_selection: { kind: 'untrusted', value: expect.stringContaining(mention.path) },
+    });
     expect(listPlugins).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: source.rootPath, threadId: turn.threadId }));
 
     listPlugins.mockResolvedValue({ ok: true, plugins: [] });
