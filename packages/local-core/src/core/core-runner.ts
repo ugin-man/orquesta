@@ -5,7 +5,7 @@ import { AssistantConversation } from './assistant-conversation';
 import { prepareDirectAgentConversation } from './direct-agent-conversation';
 import { readAssignmentArtifact } from './specialist-execution';
 import { P3_ASSISTANT_ID, P3_COORDINATOR_ID, isP3Specialist } from '../contracts/p3-assistant';
-import { specialistContexts, readSpecialistProfile } from './luca-specialist-provisioner';
+import { specialistContexts } from './luca-specialist-provisioner';
 import { CoordinatorPlanning } from './coordinator-planning';
 import { requestIntake } from './assistant-request-intake';
 import { scanProjectFileInventory, testFileEvidence } from '@orquesta/project-structure/src/project-file-inventory.js';
@@ -210,13 +210,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
   });
   const inspections = new InspectionRunController({ runtime });
   const workflows = new WorkflowRunController({ runtime });
-  const planning = new CoordinatorPlanning(runtime, async projectId => {
-    const snapshot = repository.getSnapshot();
-    if (snapshot.project.id !== projectId || !snapshot.project.rootPathLabel) return [];
-    const projectRoot = snapshot.project.rootPathLabel;
-    return Promise.all(snapshot.agents.filter(agent => isP3Specialist(agent.id))
-      .map(async agent => ({ ...(await readSpecialistProfile(projectRoot, agent.id) ?? {}), id: agent.id, title: agent.displayName, specialty: agent.roleSummary ?? agent.role })));
-  }, () => repository.refresh(), resolveDesktopOperationRoot);
+  const planning = new CoordinatorPlanning(runtime, () => repository.refresh(), resolveDesktopOperationRoot);
   let planningRequested = false, planningRunning = false;
   let planningRetry: ReturnType<typeof setTimeout> | undefined;
   const kickPlanning = () => {

@@ -1,7 +1,8 @@
 import type { AssignmentOutput, AssistantRequestItem, OrchestrationConversationItem, SpecialistExecutionView } from '../contracts/p3-assistant';
 import type { Intake } from './assistant-request-intake';
 import type { MessageDeliveryRecord } from './message-ledger-v2';
-import { executionAttempts, executionWorkId } from './specialist-execution';
+import { executionWorkId } from './specialist-execution';
+import { executionAttempts } from './returning-specialists';
 
 /** Rebuild conversation handoffs and results from the project journals. */
 export async function orchestrationConversation(request: AssistantRequestItem, snapshot: ReturnType<Intake['snapshot']>,

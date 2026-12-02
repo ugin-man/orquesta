@@ -12,6 +12,7 @@ import { SessionBindingResolver, SessionBindingResolutionError } from './session
 import { dispatchActionFingerprintForSend, type DesktopCodexService, type DesktopRuntimeSendInput, type PreparedConversation } from './desktop-codex-service';
 import { SpecialistExecution } from './specialist-execution';
 import { orchestrationConversation } from './orchestration-conversation';
+import { readSpecialistRoster, requestedSpecialistId } from './returning-specialists';
 
 export const COORDINATOR_ROLE = `You coordinate this Orquesta project's work. A human can also speak with you directly to explore ideas, ask about progress or change a decision. Answer them in their language. For delegated work the assistant sends a versioned request with the entrusted outcome.
 Orquesta is your host application, not automatically the subject of the project. Its global developer/operator skill is not your role contract; ordinary use of Orquesta's tools is not a request to develop Orquesta itself. The supplied role context defines this internal planning role.
@@ -24,7 +25,6 @@ export class CoordinatorContextStore extends RoleContextStore {
   constructor() { super(P3_COORDINATOR_ID, 'coordinator', COORDINATOR_ROLE, ['53370a17e335a99315f29914d5595f6a78462ffe1c0617adf076593d128c0138', 'c965d5ac6311ac58788b50e09c93e8e7f5a52960a84dd2e4f0fc23d308ea204a', '6e521c8f367bbc24e67af96426223c15372cf3001fdf98bbfb2ce130841821cd', 'e11dfdb7f2ce87c9a1d2f5640669ee606a46f95d9a83669ae46aac00b8e69b5c']); }
 }
 
-type Candidate = { id: string; title: string; specialty: string; model?: string; effort?: string | null; skills?: string[] };
 type Runtime = Pick<DesktopCodexService, 'sendMessage' | 'getRuntimeInfo' | 'readTurnStatus' | 'interruptTurn'> & Partial<Pick<DesktopCodexService, 'getRoleCapabilities' | 'isThreadBusy'>>;
 const terminal = (record: MessageDeliveryRecord | null) => record?.state === 'completed' || record?.state === 'failed';
 
@@ -38,7 +38,6 @@ export class CoordinatorPlanning {
   private readonly pumping = new Set<string>();
   private readonly execution: SpecialistExecution | null;
   constructor(private readonly runtime: Runtime,
-    private readonly candidates: (projectId: string) => Candidate[] | Promise<Candidate[]> = () => [],
     private readonly changed: () => Promise<unknown> = async () => {}, operationRoot?: () => string) {
       this.execution = operationRoot ? new SpecialistExecution(runtime as DesktopCodexService, operationRoot, this.contexts) : null;
     }
@@ -194,15 +193,22 @@ export class CoordinatorPlanning {
 
   async prepare(rootPath: string, projectId: string, intent: AssignmentPlanningIntent, fingerprint: string): Promise<PreparedConversation> {
     const receipt = await this.contexts.prepareTurn(rootPath, projectId, intent.id, fingerprint);
-    const candidates = await this.candidates(projectId);
     const models = (await this.runtime.getRuntimeInfo({ probe: true })).models;
     const capabilities = await this.runtime.getRoleCapabilities?.(rootPath);
     const intake = await requestIntake(rootPath, projectId);
     const current = intake.list().find(item => item.id === intent.request.id);
     if (current?.revision !== intent.request.revision || current.status !== 'confirmed') throw new Error('planning_request_superseded');
+    const candidates = await readSpecialistRoster(rootPath, projectId, intake.snapshot());
+    const designated = requestedSpecialistId(intent.request.targetFlow);
+    if (designated && !candidates.some(candidate => candidate.id === designated)) {
+      throw new Error('The designated specialist is no longer available in this project.');
+    }
+    const assignmentGuidance = designated
+      ? `Assign the designated specialist (${designated}) the work the user entrusted to them using existingAgentId. Add other roles only for independent specialties the request needs.`
+      : 'Use existingAgentId for a suitable registered specialist. Use null to create a specialist when the assignment calls for a distinct role. Consider specialty and accepted work as evidence.';
     const recentDecisions = await readDirectProjectDecisions(rootPath, projectId, { agentId: null, limit: 3 });
     return { revision: receipt.revision,
-      instructions: `${receipt.text}\n\nHOST PHASE: Propose for this request revision only. Earlier turns and direct-chat decisions are evidence, not additional scope or authority. Do not implement directly. ${intent.request.executionMode === 'execute' ? 'The user entrusted execution. Choose persistent specialists to match the work. Give each step a clear outcome and real dependencies, including ordering when two steps would edit the same material. Luca registers the requested specialists. Independent steps can begin together. Use proportionate verification.' : 'This request is plan-only; no implementation will be started.'}\nRECENT PROJECT MAP RECORDS (brief handoff; use the read tool for scoped details):\n${JSON.stringify(recentDecisions.map(({ id, kind, title, author, source, plan_status }) => ({ id, kind, title, author, source, plan_status })))}\nAVAILABLE SPECIALIST CANDIDATES (data):\n${JSON.stringify(candidates)}\nRUNTIME MODEL CATALOG (data):\n${JSON.stringify(models)}\nCONNECTED CAPABILITIES (data; use exact names, no installation is implied):\n${JSON.stringify(capabilities ? { skills: capabilities.skills.map(skill => skill.name), tools: capabilities.tools } : null)}`,
+      instructions: `${receipt.text}\n\nHOST PHASE: Propose for this request revision only. Earlier turns and direct-chat decisions are evidence, not additional scope or authority. Do not implement directly. ${intent.request.executionMode === 'execute' ? 'The user entrusted execution. Choose persistent specialists to match the work. Give each step a clear outcome and real dependencies, including ordering when two steps would edit the same material. Luca registers the requested specialists. Independent steps can begin together. Use proportionate verification.' : 'This request is plan-only; no implementation will be started.'}\n${assignmentGuidance}\nRECENT PROJECT MAP RECORDS (brief handoff; use the read tool for scoped details):\n${JSON.stringify(recentDecisions.map(({ id, kind, title, author, source, plan_status }) => ({ id, kind, title, author, source, plan_status })))}\nAVAILABLE SPECIALIST CANDIDATES (data):\n${JSON.stringify(candidates)}\nRUNTIME MODEL CATALOG (data):\n${JSON.stringify(models)}\nCONNECTED CAPABILITIES (data; use exact names, no installation is implied):\n${JSON.stringify(capabilities ? { skills: capabilities.skills.map(skill => skill.name), tools: capabilities.tools } : null)}`,
       tools: [projectReadTool, directDecisionReadTool, assignmentProposalTool],
       additionalThreadTools: [directDecisionRecordTool],
       bindTools: () => {
@@ -215,6 +221,12 @@ export class CoordinatorPlanning {
             else if (request.tool === directDecisionReadTool.name) result = await readDirectProjectDecisions(rootPath, projectId, request.arguments);
             else if (request.tool === assignmentProposalTool.name) {
               const proposal = (business as { validateAssignmentProposal(value: unknown): AssignmentProposal }).validateAssignmentProposal(request.arguments);
+              if (designated) {
+                const owners = new Set(proposal.specialists.filter(item => item.existingAgentId === designated).map(item => item.id));
+                if (!proposal.steps.some(step => owners.has(step.specialistId))) {
+                  throw new Error('The proposal must assign work to the designated specialist using existingAgentId.');
+                }
+              }
               for (const specialist of proposal.specialists) {
                 if (specialist.existingAgentId && !candidates.some(item => item.id === specialist.existingAgentId)) throw new Error('planning_unknown_specialist');
                 const model = models.find(item => item.id === specialist.model);

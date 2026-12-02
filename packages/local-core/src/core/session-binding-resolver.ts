@@ -1,4 +1,5 @@
 import type { SessionBindingV1 } from '@orquesta/contracts';
+import { isP3Specialist } from '../contracts/p3-assistant';
 import { readRuntimeBindingEvidence } from './runtime-binding-store';
 import { SessionBindingStore, sessionBindingLineage, type SessionBindingReadResult } from './session-binding-store';
 
@@ -82,6 +83,18 @@ function generation(binding: SessionBindingV1): AgentSessionGeneration {
   };
 }
 
+function isDispatchOwner(binding: SessionBindingV1, runtimeAuthorityId: string,
+  visibility: 'codex_task' | 'desktop_only', forDispatch: boolean): boolean {
+  return binding.session_kind === 'persistent_agent'
+    && binding.handoff_status === 'accepted'
+    && binding.binding_status === 'bound'
+    && binding.ownership_status === 'owner'
+    && ((['active', 'rotation_preparing', 'rotation_pending'].includes(binding.rotation_state) && binding.accepts_new_work)
+      || (forDispatch && ['rotation_required', 'draining', 'checkpointed'].includes(binding.rotation_state)))
+    && binding.runtime_authority_id === runtimeAuthorityId
+    && binding.visibility === visibility;
+}
+
 export class SessionBindingResolver {
   readonly #store: SessionBindingStore;
 
@@ -105,17 +118,8 @@ export class SessionBindingResolver {
 
   async #resolveOwner(rootPath: string, projectId: string, agentId: string, forDispatch: boolean, registeredThreadId?: string): Promise<ActiveAgentSession> {
     const { bindings, runtimeAuthorityId, expectedVisibility } = await this.#read(rootPath, projectId);
-    const matches = bindings.filter((binding) => (
-      binding.agent_id === agentId
-      && binding.session_kind === 'persistent_agent'
-      && binding.handoff_status === 'accepted'
-      && binding.binding_status === 'bound'
-      && binding.ownership_status === 'owner'
-      && ((['active', 'rotation_preparing', 'rotation_pending'].includes(binding.rotation_state) && binding.accepts_new_work)
-        || (forDispatch && ['rotation_required', 'draining', 'checkpointed'].includes(binding.rotation_state)))
-      && binding.runtime_authority_id === runtimeAuthorityId
-      && binding.visibility === expectedVisibility
-    ));
+    const matches = bindings.filter(binding => binding.agent_id === agentId
+      && isDispatchOwner(binding, runtimeAuthorityId, expectedVisibility, forDispatch));
     if (matches.length === 0) {
       fail('SESSION_BINDING_ACTIVE_OWNER_MISSING', `Agent ${agentId} has no accepted active owner binding`);
     }
@@ -129,6 +133,19 @@ export class SessionBindingResolver {
       threadId: matches[0].thread_id,
       attachmentToolState: attachmentToolState(matches[0])
     };
+  }
+
+  async listDispatchSpecialists(rootPath: string, projectId: string): Promise<string[]> {
+    const { bindings, runtimeAuthorityId, expectedVisibility } = await this.#read(rootPath, projectId);
+    const owners = new Map<string, SessionBindingV1[]>();
+    for (const binding of bindings) {
+      if (!isP3Specialist(binding.agent_id) || !isDispatchOwner(binding, runtimeAuthorityId, expectedVisibility, true)) continue;
+      const matches = owners.get(binding.agent_id) ?? [];
+      matches.push(binding);
+      owners.set(binding.agent_id, matches);
+    }
+    return [...owners].flatMap(([agentId, matches]) =>
+      matches.length === 1 && matches[0].placement_intent_id ? [agentId] : []);
   }
 
   async resolveConversationSessions(

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { AssistantContextStore } from './assistant-context-store';
 import { requestIntake, requestUpdateTool } from './assistant-request-intake';
+import { readSpecialistRoster, requestedSpecialistId } from './returning-specialists';
 import { SessionBindingStore } from './session-binding-store';
 import { readRuntimeBindingEvidence } from './runtime-binding-store';
 import { P3_ASSISTANT_ID, P3_COORDINATOR_ID, type AssistantRequestUpdate, type ConversationRoleId, type AssistantRequestItem } from '../contracts/p3-assistant';
@@ -54,6 +55,7 @@ export class AssistantConversation {
     const read = async () => (await (this.readRequests?.(input.rootPath, input.projectId) ?? Promise.resolve(intake.list())))
       .map(({ conversation: _displayHistory, ...request }) => request);
     const onRequest = this.onRequest;
+    const specialists = await readSpecialistRoster(input.rootPath, input.projectId, intake.snapshot());
     const recent = (await read()).slice(0, 20).map(({ id, revision, title, status, executionState, planning }) => ({
       id, revision, title, status, executionState, planningState: planning?.state,
     }));
@@ -61,7 +63,7 @@ export class AssistantConversation {
       access: 'human-selected',
       messageSource: 'human',
       revision: receipt.revision,
-      instructions: `${receipt.text}\n\nThis context replaces earlier role guidance, including instructions the user has cleared. Use targetFlow="coordinator:work" for entrusted execution and "coordinator:plan" for a plan. If executionMode is available, set it to execute or plan accordingly. Share settled design decisions and observed trial outcomes with the project decision tools. In older conversations without those tools, retain the settled outcome in the decisions field of a request draft. When the human asks to keep an idea in the project map, save it as a plan with status idea. Link subsequent progress and trials to the plan. Leave casual brainstorming in the conversation. Recording map entries starts no work.\n\nCurrent requests (brief; consult orquesta_request_list for detailed status):\n${JSON.stringify(recent)}`,
+      instructions: `${receipt.text}\n\nThis context replaces earlier role guidance, including instructions the user has cleared. Use targetFlow="coordinator:work" for entrusted execution and "coordinator:plan" for a plan. If executionMode is available, set it to execute or plan accordingly.\n\nA new outcome after completed work is a separate request even when the user wants the same specialist. Use the specialist roster and accepted work titles to resolve references to a previous owner. When the user designates an existing specialist, set targetFlow to "coordinator:work/<agentId>" or "coordinator:plan/<agentId>" using that exact roster ID. If the designation is ambiguous, ask only for the missing identity. Leave the flow unqualified when the user leaves the choice to the coordinator.\n\nShare settled design decisions and observed trial outcomes with the project decision tools. In older conversations without those tools, retain the settled outcome in the decisions field of a request draft. When the human asks to keep an idea in the project map, save it as a plan with status idea. Link subsequent progress and trials to the plan. Leave casual brainstorming in the conversation. Recording map entries starts no work.\n\nCurrent requests (brief; consult orquesta_request_list for detailed status):\n${JSON.stringify(recent)}\n\nREGISTERED SPECIALISTS AND THEIR RECENT ACCEPTED WORK (data):\n${JSON.stringify(specialists)}`,
       tools: [projectReadTool, directDecisionReadTool, directDecisionRecordTool, requestUpdateTool, { type: 'function', name: 'orquesta_request_list', description: 'Read saved request intake, including IDs and revisions. No execution is started.',
         inputSchema: { type: 'object', additionalProperties: false, properties: {}, required: [] } }],
       bindTools: scope => {
@@ -79,8 +81,14 @@ export class AssistantConversation {
                 projectId: input.projectId, agentId: P3_ASSISTANT_ID, messageId: source.current().messageId, threadId: scope.threadId, turnId: scope.turnId,
               }, request.arguments);
               else if (request.tool === 'orquesta_request_list') result = await read();
-              else if (request.tool === requestUpdateTool.name) result = intake.update(request.arguments as AssistantRequestUpdate, { kind: 'agent', ...source.current() });
-              else throw new Error('assistant_tool_not_allowed');
+              else if (request.tool === requestUpdateTool.name) {
+                const update = request.arguments as AssistantRequestUpdate;
+                const selected = typeof update?.targetFlow === 'string' ? requestedSpecialistId(update.targetFlow) : null;
+                if (selected && !(await readSpecialistRoster(input.rootPath, input.projectId, intake.snapshot())).some(item => item.id === selected)) {
+                  throw new Error('The selected specialist has no available owner in this project. Use an ID from the registered roster.');
+                }
+                result = intake.update(update, { kind: 'agent', ...source.current() });
+              } else throw new Error('assistant_tool_not_allowed');
               if (request.tool === requestUpdateTool.name && onRequest) result = await onRequest({ ...input,
                 request: result as AssistantRequestItem, requestedModel: input.requestedModel ?? null, effort: input.effort ?? null });
               response = { success: true, contentItems: [{ type: 'inputText' as const, text: JSON.stringify(result) }] };

@@ -43,3 +43,11 @@ test('explicit UI confirmation is retained as a user action, not fabricated assi
   assert.equal(confirmed.sourceMessageId, 'ui-1');
   assert.equal(confirmed.status, 'confirmed');
 });
+
+test('a specialist-qualified plan cannot become executable through a conflicting mode', () => {
+  const { store } = create();
+  const targetFlow = 'coordinator:plan/p3-specialist-0123456789ab-1';
+  assert.throws(() => store.update(update({ targetFlow, executionMode: 'execute' }), source), /specialist_flow_invalid/);
+  assert.throws(() => store.update(update({ targetFlow: 'coordinator:work/missing-id' }), source), /specialist_flow_invalid/);
+  assert.equal(store.update(update({ targetFlow }), source).executionMode, 'plan');
+});

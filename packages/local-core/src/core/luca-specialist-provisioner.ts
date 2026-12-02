@@ -96,7 +96,9 @@ export class LucaSpecialistProvisioner {
       const bindings = await new SessionBindingStore().read(rootPath, projectId);
       if (bindings.status === 'ready') registrationMessageId = bindings.state.sessions.find(item => item.agent_id === agentId && item.ownership_status === 'owner')?.provisioning_request_id ?? null;
     }
-    return { agentId, taskId, threadId: active.threadId, registrationMessageId, title: specialist.title,
+    const title = typeof existingProfile?.displayName === 'string' && existingProfile.displayName.trim()
+      ? existingProfile.displayName : specialist.title;
+    return { agentId, taskId, threadId: active.threadId, registrationMessageId, title,
       model: model.id, effort, skills: [...specialist.requiredSkills], tools: [...specialist.requiredTools] };
   }
 }

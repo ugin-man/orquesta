@@ -669,6 +669,180 @@ describe('project message delivery storage activation', () => {
     }
   }, 30000);
 
+  test('a later returns request reuses the pricing specialist, their instructions and their accepted work', async () => {
+    const root = await runtimeProject(), projectId = 'project-1';
+    const project = { rootPath: root, projectId };
+    vi.stubEnv('ORQUESTA_NEXT_RUNTIME_DIST', PRODUCT_ROOT);
+    const ledger = new MessageLedger();
+    const replies = new Map<string, { threadId: string; turnId: string; text: string }>();
+    const events: Array<Record<string, unknown>> = [];
+    let inbound!: (message: unknown) => void;
+    let notify!: (event: RuntimeNotification) => void;
+    let requestCount = 0;
+    let accountingId = '';
+    const first = '価格表示を直して。別担当で告知メモも作って。';
+    const second = '前に担当した会計の人に、返品も頼んで。';
+    const person = (id: string, title: string, specialty: string, existingAgentId: string | null = null) =>
+      ({ id, title, specialty, existingAgentId, model: null, effort: null, contextRefs: [], requiredSkills: [], requiredTools: [] });
+    const step = (id: string, title: string, specialistId: string) =>
+      ({ id, title, description: title, specialistId, dependsOn: [] });
+    const runtime = {
+      subscribe: vi.fn((listener: typeof notify) => { notify = listener; }),
+      subscribeApprovals: vi.fn(), subscribeApprovalExpirations: vi.fn(), selectAttachmentAuthority: vi.fn(),
+      clearAttachmentAuthority: vi.fn(), shutdown: vi.fn(), listProjectThreads: vi.fn(async () => []),
+      migrateMessageDeliveryStorage: vi.fn(migrateLegacyMessageLedger),
+      getRuntimeInfo: vi.fn(async () => ({ models: [{ id: 'fixture-model', supportedReasoningEfforts: [] }] })),
+      getRoleCapabilities: vi.fn(async () => ({ skills: [], tools: [] })),
+      readTurnStatus: vi.fn(async () => 'completed'),
+      listConversation: vi.fn(async ({ targetAgentId, threadId }: { targetAgentId: string; threadId: string }) => {
+        const messages = [...replies.values()].filter(reply => reply.threadId === threadId);
+        return { items: (messages.length ? messages : [{
+          turnId: `turn-${targetAgentId}`,
+          text: `<orquesta_foundation_receipt version="1" agent_id="${targetAgentId}" status="accepted" />`,
+        }]).map(item => ({ ...item, id: `item-${item.turnId}`, role: 'agent', targetAgentId })), nextCursor: null };
+      }),
+      sendMessage: vi.fn(async (input: DesktopRuntimeSendInput) => {
+        const threadId = input.threadId ?? `thread-${input.targetAgentId}`;
+        if (!input.prepareConversation) return { threadId, turnId: `turn-${input.targetAgentId}` };
+        const turnId = `turn-${input.correlationId}`, actionFingerprint = await dispatchActionFingerprintForSend(input);
+        const delivery = { ...project, messageId: input.messageId!, correlationId: input.correlationId,
+          targetAgentId: input.targetAgentId, actionFingerprint };
+        await ledger.record({ ...delivery, threadId: null, turnId: null, state: 'queued' });
+        await ledger.record({ ...delivery, threadId, turnId: null, state: 'thread_ready' });
+        await input.onThreadReady?.(threadId);
+        const prepared = await input.prepareConversation(actionFingerprint);
+        await ledger.record({ ...delivery, threadId, turnId: null, state: 'turn_starting' });
+        await ledger.record({ ...delivery, threadId, turnId, state: 'turn_started' });
+        const tools = prepared.bindTools({ threadId, turnId } as never);
+        const call = async (tool: string, args: unknown, success = true) => {
+          const { response } = await tools.handle({ tool, arguments: args } as never);
+          expect(response.success, JSON.stringify(response)).toBe(success);
+        };
+        if (input.targetAgentId === 'p3-assistant') {
+          const returning = input.text === second;
+          if (returning) {
+            const roster = JSON.parse(prepared.instructions.split('REGISTERED SPECIALISTS AND THEIR RECENT ACCEPTED WORK (data):\n')[1]);
+            expect(roster.find((item: { id: string }) => item.id === accountingId)).toMatchObject({
+              title: '会計担当', specialty: '価格表示と返品に関する会計ルール',
+              recentAcceptedWork: [{ title: '価格表示と告知メモ', step: '価格表示の修正' }],
+            });
+            expect(prepared.instructions).not.toMatch(/ACCOUNTING_PRIVATE|COPY_PRIVATE|COPY_RESULT/);
+          }
+          // The legacy tool shape has no executionMode. The explicit route
+          // carries the same assignment across a reopened assistant thread.
+          await call('orquesta_request_update', {
+            operationId: input.correlationId, requestId: null, expectedRevision: 0, status: 'confirmed',
+            title: returning ? '返品処理' : '価格表示と告知メモ', scope: input.text,
+            decisions: '', openQuestions: '', authorizationQuote: input.text,
+            targetFlow: returning ? `coordinator:work/${accountingId}` : 'coordinator:work',
+          });
+        } else if (input.correlationId.startsWith('PLAN-')) {
+          const returning = input.text.includes(second);
+          const proposal = {
+            summary: returning ? '返品処理を追加' : '価格表示と告知メモを作成',
+            acceptanceCriteria: ['必要な成果ファイルを確認'], openQuestions: [],
+            specialists: returning
+              ? [person('accounting', '返品担当', '返品処理', accountingId)]
+              : [person('accounting', '会計担当', '価格表示と返品に関する会計ルール'), person('copy', '告知担当', '販促文案')],
+            steps: returning ? [step('returns', '返品処理の追加', 'accounting')]
+              : [step('pricing', '価格表示の修正', 'accounting'), step('copy', '告知メモの作成', 'copy')],
+          };
+          if (returning) {
+            expect(prepared.instructions).toContain(`designated specialist (${accountingId})`);
+            await call('orquesta_assignment_propose', { ...proposal, specialists: [person('accounting', '別の会計担当', '返品処理')] }, false);
+          }
+          await call('orquesta_assignment_propose', proposal);
+        } else if (input.correlationId.endsWith('-review')) {
+          replies.set(turnId, { threadId, turnId, text: JSON.stringify({ accepted: true, summary: '成果を確認済み', revisionInstructions: null }) });
+        } else {
+          const returning = input.text.includes(second);
+          const copy = input.text.includes('告知メモの作成');
+          const file = returning ? 'returns.txt' : copy ? 'announcement.txt' : 'pricing.txt';
+          const result = returning ? '返品にも税込価格を使用' : copy ? 'COPY_RESULT' : '価格は税込表示で統一';
+          if (returning) {
+            expect(input.targetAgentId).toBe(accountingId);
+            expect(input.threadId).toBe(`thread-${accountingId}`);
+            expect(prepared.instructions).toContain('価格表示と返品に関する会計ルール');
+            expect(prepared.instructions).toContain('ACCOUNTING_PRIVATE');
+            expect(prepared.instructions).toContain('ACCOUNTING_MEMORY');
+            expect(prepared.instructions).toContain('価格は税込表示で統一');
+            expect(prepared.instructions).toContain('pricing.txt');
+            expect(prepared.instructions).not.toMatch(/COPY_PRIVATE|COPY_RESULT|announcement\.txt/);
+            expect(await readFile(path.join(root, 'pricing.txt'), 'utf8')).toBe('価格は税込表示で統一');
+          }
+          await writeFile(path.join(root, file), result);
+          await call('orquesta_specialist_result', { summary: result, outcome: 'completed', artifacts: [file], checks: ['成果ファイルを確認'] });
+        }
+        await tools.expire('fixture');
+        await ledger.record({ ...delivery, threadId, turnId, state: 'completed' });
+        notify({ kind: 'provider_connection', state: 'connected', providerConnectionId: 'fixture' });
+        return { threadId, turnId };
+      }),
+    };
+    const request = async (type: string, fields: Record<string, unknown> = {}, correlationId = `call-${++requestCount}`) => {
+      inbound({ type, correlationId, ...fields });
+      await vi.waitFor(() => expect(events.some(event => event.correlationId === correlationId)).toBe(true), { timeout: 5000 });
+      return events.find(event => event.correlationId === correlationId)!;
+    };
+    const open = async () => {
+      runDesktopCore(runtime as unknown as DesktopCodexService, {
+        postMessage: event => events.push(event as unknown as Record<string, unknown>),
+        onMessage: listener => { inbound = listener; }, exit: vi.fn(),
+      });
+      await request('repository.select', { ...project, attachmentSealedRoot: path.join(root, 'attachments') });
+      expect((await request('project.bootstrap')).result).toMatchObject({ status: 'ready' });
+    };
+    const stop = async () => {
+      const count = events.filter(event => event.type === 'core.stopped').length;
+      inbound({ type: 'core.shutdown' });
+      await vi.waitFor(() => expect(events.filter(event => event.type === 'core.stopped')).toHaveLength(count + 1));
+    };
+    const sendHuman = (messageId: string, text: string) => request('runtime.send', {
+      ...project, threadId: null, targetAgentId: 'p3-assistant', text, attachments: [], selectedContextIds: [],
+      messageId, actionFingerprint: 'a'.repeat(64),
+    }, messageId);
+    const completed = async (title: string) => {
+      let result!: AssistantRequestItem;
+      await vi.waitFor(async () => {
+        const items = (await request('assistant.requests.read', project)).requests as AssistantRequestItem[];
+        result = items.find(item => item.title === title)!;
+        expect(result?.execution?.state).toBe('completed');
+      }, { timeout: 8000 });
+      return result!;
+    };
+    await open();
+    try {
+      expect((await sendHuman('price-display', first)).type).toBe('runtime.dispatch.accepted');
+      const initial = await completed('価格表示と告知メモ');
+      const outputs = initial.conversation?.find(item => item.kind === 'result')?.outputs ?? [];
+      accountingId = outputs.find(item => item.artifacts.some(artifact => artifact.path === 'pricing.txt'))!.agentId;
+      const copyId = outputs.find(item => item.artifacts.some(artifact => artifact.path === 'announcement.txt'))!.agentId;
+      for (const [targetAgentId, text] of [[accountingId, 'ACCOUNTING_PRIVATE'], [copyId, 'COPY_PRIVATE']]) {
+        const { context } = await request('assistant.context.read', { ...project, targetAgentId });
+        const expectedRevision = (context as { savedRevision: string }).savedRevision;
+        expect((await request('assistant.context.save', { ...project, targetAgentId, text, expectedRevision })).type)
+          .toBe('assistant.context.result');
+      }
+      await writeFile(path.join(root, '.orquesta/context/agents', accountingId, 'MEMORY.md'), 'ACCOUNTING_MEMORY');
+      await stop();
+      await open();
+      runtime.listConversation.mockClear();
+      expect((await sendHuman('returns', second)).type).toBe('runtime.dispatch.accepted');
+      const followup = await completed('返品処理');
+      expect(followup.id).not.toBe(initial.id);
+      expect(followup.conversation?.find(item => item.kind === 'result')?.outputs).toEqual([
+        expect.objectContaining({ agentId: accountingId, agentLabel: '会計担当',
+          artifacts: [expect.objectContaining({ path: 'returns.txt' })] }),
+      ]);
+      expect(await readFile(path.join(root, 'returns.txt'), 'utf8')).toBe('返品にも税込価格を使用');
+      expect(runtime.listConversation.mock.calls.some(([query]) => query.targetAgentId === copyId)).toBe(false);
+      const bindings = await new SessionBindingStore().read(root, projectId);
+      expect(bindings.status === 'ready' && bindings.state.sessions.filter(item => item.agent_id.startsWith('p3-specialist-'))).toHaveLength(2);
+    } finally {
+      await stop();
+    }
+  }, 30_000);
+
   test('migrates a normal legacy ledger idempotently and leaves it immediately writable', async () => {
     const root = await runtimeProject();
     const legacyPath = path.join(root, '.orquesta', 'state', 'messages.jsonl');
