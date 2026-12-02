@@ -97,8 +97,9 @@ test('P3 preview keeps the handoff and reviewed evidence attached to the right c
 
     const result = await screen.findByRole('article', { name: 'Coordinator message' });
     await user.click(within(result).getByText('Artifacts and checks'));
-    expect(within(result).getByRole('button', { name: 'reports/customer-import-preview.md' })).toBeVisible();
-    expect(within(result).getByText(/追加2件、更新1件、エラー1件/)).toBeVisible();
+    await user.click(within(result).getByRole('button', { name: 'Open reports/customer-import-preview.md' }));
+    expect(await within(result).findByText(/顧客データへの保存は未実施/, { selector: 'pre' })).toBeVisible();
+    expect(within(result).getByText('サンプル4行を確認：追加2件、更新1件、エラー1件。')).toBeVisible();
     expect(screen.queryByText(/取り込み画面の案内や、エラー表示について直接相談できます/)).toBeNull();
   } finally {
     clock.mockRestore();

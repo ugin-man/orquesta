@@ -419,17 +419,49 @@ test("Business integration remains confined to its owned runtime boundary", () =
       "packages/local-core/src/core/rogue.ts",
       'import business from "@orquesta/business-orchestrator";',
     ),
-    /escaped the single Local Core seam/u,
+    /outside its registered Local Core boundary/u,
   );
   assert.match(
     localCoreIntegrationViolation(
       "packages/local-core/src/core/rogue.ts",
       'import store from "../../../../node_modules/@orquesta/event-store";',
     ),
-    /escaped the single Local Core seam/u,
+    /outside its registered Local Core boundary/u,
   );
   assert.deepEqual(
     localCoreIntegrationImportSpecifiers('import value from "@orquesta/contracts";'),
     [],
   );
+});
+
+test("P3 uses the Business public entry from its registered runtime and type-only seams", () => {
+  const planning = "packages/local-core/src/core/coordinator-planning.ts";
+  const contract = "packages/local-core/src/contracts/p3-assistant.ts";
+  assert.equal(localCoreIntegrationViolation(planning, 'import business from "@orquesta/business-orchestrator";'), null);
+  assert.equal(localCoreIntegrationViolation(contract, 'export type { AssignmentProposal } from "@orquesta/business-orchestrator";'), null);
+  assert.match(localCoreIntegrationViolation(contract, 'import business from "@orquesta/business-orchestrator";'), /types only/u);
+  assert.match(localCoreIntegrationViolation(planning, 'import store from "@orquesta/event-store";'), /only the public Business package entry/u);
+  assert.match(localCoreIntegrationViolation(planning, 'import business from "../../../business-orchestrator/src/index.js";'), /only the public Business package entry/u);
+});
+
+test("checks the moved chat view against the single application execution authority", () => {
+  const state = "export interface ApplicationState { executions: Record<string, unknown>; }";
+  const workspace = "export function view(state) { return state.project; }";
+  const chat = "export function chat(state) { return state.executions; }";
+  assert.deepEqual(applicationExecutionAuthorityViolations(state, workspace, chat), []);
+  assert.match(applicationExecutionAuthorityViolations(state, workspace, chat.replace("state.executions", "state.project"))[0], /Chat must read/u);
+  assert.match(applicationExecutionAuthorityViolations(state, workspace, chat.replace("state.executions", 'state.executions ?? state["activeTurns"]'))[0], /second authority/u);
+});
+
+test("folder registration uses the Native selection reference and stays read-only", () => {
+  const commands = fs.readFileSync(path.join(root, "apps/orquesta-desktop-next/src-tauri/src/commands.rs"), "utf8");
+  assert.deepEqual(readOnlyProjectPathBoundaryViolations(undefined, commands), []);
+  assert.match(readOnlyProjectPathBoundaryViolations(undefined, commands.replace(
+    "selected.root_for(&selection_ref, &session, window.label())?",
+    "input.root_path",
+  ))[0], /Native folder selection/u);
+  assert.match(readOnlyProjectPathBoundaryViolations(undefined, commands.replace(
+    "registry.register_read_only_named(&root_path, Some(&input.project_name))?",
+    "registry.select(&root_path)?",
+  ))[0], /register the selected project read-only/u);
 });

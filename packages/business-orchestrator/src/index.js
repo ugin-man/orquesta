@@ -1,7 +1,9 @@
 "use strict";
 
+const { validateAssignmentProposal } = require("./assignment-planning");
+
 module.exports = {
-  ...require("./assignment-planning"),
+  validateAssignmentProposal,
   ...require("./request-intake"),
   ...require("./contract"),
   ...require("./acceptance"),
