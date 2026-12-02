@@ -105,9 +105,11 @@ export class SpecialistExecution {
     const byStep = new Map(await Promise.all(siblings.map(async execution => [execution.stepId, await this.viewOne(rootPath, projectId, data, execution, deliveryFor)] as const)));
     const steps = proposal.steps.map((step): StepEvidence => {
       const view = byStep.get(step.id), specialist = proposal.specialists.find(person => person.id === step.specialistId);
+      const acceptedResult = view?.state === 'completed' ? view.result : undefined;
       return { stepId: step.id, specialistId: step.specialistId, specialistLabel: view?.registered?.title ?? specialist?.title, agentId: view?.registered?.agentId ?? specialist?.existingAgentId ?? undefined,
         taskId: view?.registered?.taskId, taskTitle: step.title, status: view?.state ?? (withdrawn ? 'cancelled' : 'queued'),
-        result: view?.review?.summary ?? view?.failure?.error ?? view?.cancelled?.reason ?? view?.result?.summary };
+        result: view?.review?.summary ?? view?.failure?.error ?? view?.cancelled?.reason ?? view?.result?.summary,
+        ...(acceptedResult ? { evidence: { artifacts: acceptedResult.artifacts, checks: acceptedResult.checks } } : {}) };
     });
     const progress = aggregateStepEvidence(steps), counts = progress.counts;
     const state: SpecialistExecutionView['state'] = counts.completed === progress.total ? 'completed'

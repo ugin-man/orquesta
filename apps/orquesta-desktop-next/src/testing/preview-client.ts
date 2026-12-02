@@ -32,6 +32,7 @@ import type {
   VoiceOperationStatus,
   VoiceStatus,
 } from '../domain/models';
+import { P3Journey, PREVIEW_WORK_MS, PREVIEW_REVIEW_MS } from './p3-journey';
 import { compareConversationEntryOrder } from '../domain/exact-order';
 import {
   type AttachmentBinarySource,
@@ -438,6 +439,7 @@ function stoppedStatus(revision: number): RuntimeStatus {
 export interface PreviewDesktopClientOptions {
   /** Browser preview uses the current entry flow; older focused fixtures can stay coordinator-based. */
   assistantFirst?: boolean;
+  p3Journey?: boolean;
   recovery?: boolean;
   state?: 'ready' | 'empty' | 'uninitialized';
   organizationSize?: number;
@@ -458,7 +460,8 @@ export class PreviewMethodNotConfiguredError extends Error {
 export class PreviewDesktopClient implements DesktopClient {
   readonly #assistantFirst: boolean;
   #assistantContext: AssistantContextView | null = null;
-  #assistantRequests: AssistantRequestItem[] = [];
+  readonly #journey: P3Journey | null;
+  #journeyTimer: ReturnType<typeof setTimeout> | undefined;
   readonly #listeners = new Set<(event: DesktopEvent) => void>();
   readonly #messages: ReadonlyMap<string, ConversationMessage[]>;
   readonly #status: RuntimeStatus;
@@ -482,6 +485,7 @@ export class PreviewDesktopClient implements DesktopClient {
 
   constructor(options: PreviewDesktopClientOptions = {}) {
     this.#assistantFirst = options.assistantFirst === true;
+    this.#journey = options.p3Journey && (!options.state || options.state === 'ready') ? new P3Journey() : null;
     let status = clone(readyStatus);
     let snapshot: WorkspaceSnapshot | null = clone(previewSnapshot);
     let projects = clone(previewProjects);
@@ -524,7 +528,7 @@ export class PreviewDesktopClient implements DesktopClient {
     this.#status = status;
     this.#snapshot = snapshot;
     this.#projects = projects;
-    this.#messages = messages;
+    this.#messages = this.#journey?.messages ?? messages;
     this.#showBusinessFixture = showBusinessFixture;
     this.#conversationActivityFixture = options.conversationActivityFixture === true;
     if (options.theme) this.#settings = { ...this.#settings, theme: options.theme };
@@ -551,7 +555,7 @@ export class PreviewDesktopClient implements DesktopClient {
       starterCreationRecoveries: [],
       settings: clone(this.#settings),
       selectedProjectId: this.#status.projectId,
-      snapshot: clone(this.#snapshot),
+      snapshot: this.#snapshot ? this.#readPreviewSnapshot() : null,
       dispatchRecovery: clone(this.#recovery),
       pendingAttachmentSelectionIds: [],
       voiceStatus: clone(previewVoiceStatus),
@@ -560,6 +564,7 @@ export class PreviewDesktopClient implements DesktopClient {
 
   async dispose(): Promise<void> {
     this.#disposed = true;
+    clearTimeout(this.#journeyTimer);
     this.#listeners.clear();
   }
 
@@ -619,10 +624,15 @@ export class PreviewDesktopClient implements DesktopClient {
   }
 
   async recordLastWorkAgent(
-    _authority: RuntimeAuthority,
-    _targetAgentId: string,
+    authority: RuntimeAuthority,
+    targetAgentId: string,
   ): Promise<ProjectSummary> {
-    return this.#notConfigured('recordLastWorkAgent');
+    const project = this.#projects.find(project => project.id === authority.projectId);
+    if (!project || !this.#readPreviewSnapshot().agents.some(agent => agent.id === targetAgentId)) {
+      throw new Error('Preview conversation is unavailable.');
+    }
+    project.lastWorkAgentId = targetAgentId;
+    return clone(project);
   }
 
   async chooseProjectFolder(_renderer: RendererAuthority): Promise<import('../domain/models').ProjectFolderSelection | null> {
@@ -662,9 +672,13 @@ export class PreviewDesktopClient implements DesktopClient {
     return clone(this.#status);
   }
 
-  async readSnapshot(_authority: RuntimeAuthority): Promise<WorkspaceSnapshot> {
+  #readPreviewSnapshot(): WorkspaceSnapshot {
     if (!this.#snapshot) throw new Error('No project is active.');
-    return clone(this.#snapshot);
+    return clone(this.#journey?.snapshot(this.#snapshot) ?? this.#snapshot);
+  }
+
+  async readSnapshot(_authority: RuntimeAuthority): Promise<WorkspaceSnapshot> {
+    return this.#readPreviewSnapshot();
   }
 
   async readComposerRuntimeOptions(_renderer: RendererAuthority) {
@@ -770,6 +784,7 @@ export class PreviewDesktopClient implements DesktopClient {
       : all;
     const items = candidates.slice(-50);
     const oldest = items[0] ?? null;
+    const latest = all.at(-1);
     return {
       source: 'sqlite',
       projectId: authority.projectId,
@@ -787,15 +802,18 @@ export class PreviewDesktopClient implements DesktopClient {
         : null,
       activityOlderCursor: null,
       pendingRequestOlderCursor: null,
-      pendingRequests: previewPendingRequests.map((request) => ({
+      pendingRequests: this.#journey ? [] : previewPendingRequests.map((request) => ({
         ...clone(request),
         recoveryState: authority.activationToken === readyStatus.activationToken
           ? request.recoveryState
           : 'stale',
       })),
-      resolvedRequests: clone(previewResolvedRequests),
+      resolvedRequests: this.#journey ? [] : clone(previewResolvedRequests),
       activeTurns: [],
-      latestTurn: null,
+      latestTurn: latest?.threadId && latest.turnId ? {
+        threadId: latest.threadId, turnId: latest.turnId, targetAgentId, state: 'completed',
+        lastJournalSequence: all.length,
+      } : null,
     };
   }
 
@@ -871,9 +889,21 @@ export class PreviewDesktopClient implements DesktopClient {
 
   async sendMessage(
     _authority: RuntimeAuthority,
-    _input: SendMessageInput,
+    input: SendMessageInput,
   ): Promise<DispatchSendResult> {
-    return this.#notConfigured('sendMessage');
+    if (!this.#journey || input.attachmentRefs.length || !this.#readPreviewSnapshot().agents.some(agent => agent.id === input.targetAgentId)) {
+      return this.#notConfigured('sendMessage');
+    }
+    const { result, started } = this.#journey.send(input);
+    if (started) {
+      const publishSnapshot = () => this.emitScenarioEvent({ type: 'snapshot', snapshot: this.#readPreviewSnapshot() });
+      publishSnapshot();
+      this.#journeyTimer = setTimeout(() => {
+        publishSnapshot();
+        this.#journeyTimer = setTimeout(publishSnapshot, PREVIEW_REVIEW_MS);
+      }, PREVIEW_WORK_MS);
+    }
+    return result;
   }
 
   async interruptTurn(
@@ -917,7 +947,7 @@ export class PreviewDesktopClient implements DesktopClient {
         instructions: { text: '', revision: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', status: 'present', path: '.orquesta/context/agents/p3-assistant/USER_INSTRUCTIONS.md' },
         savedRevision: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', appliedRevision: null, appliedAt: null,
         applicationState: 'not_started', sources: ['USER_INSTRUCTIONS.md', 'SPECIALTY.md', 'MEMORY.md'].map(name => ({ path: `.orquesta/context/agents/p3-assistant/${name}`, bytes: 0, status: 'present' as const })) };
-      this.#snapshot?.agents.unshift({ id: 'p3-assistant', displayName: 'アシスタント', role: 'assistant', roleSummary: '相談と依頼の整理', status: 'standby',
+      if (!this.#journey) this.#snapshot?.agents.unshift({ id: 'p3-assistant', displayName: 'アシスタント', role: 'assistant', roleSummary: '相談と依頼の整理', status: 'standby',
         currentTaskId: null, currentTaskTitle: null, parentAgentId: null, teamId: null, lineId: null,
         progressPercent: null, lastEvidenceAt: null, recentEvidence: [], history: [] });
     }
@@ -934,7 +964,7 @@ export class PreviewDesktopClient implements DesktopClient {
 
   async assistantRequests(_authority: RuntimeAuthority, update?: AssistantRequestUpdate): Promise<AssistantRequestItem[]> {
     if (update) throw new PreviewMethodNotConfiguredError('assistantRequests');
-    return clone(this.#assistantRequests);
+    return clone(this.#journey?.requests() ?? []);
   }
 
   async saveWorkflowDefinition(
@@ -1061,13 +1091,14 @@ export function createPreviewDesktopClient(search = typeof window === 'undefined
   const theme = params.get('theme');
   const organizationSize = Number(params.get('org'));
   const organizationLines = Number(params.get('lines'));
-  const conversationMessageCount = Number(params.get('messages'));
+  const conversationMessageCount = params.has('messages') ? Number(params.get('messages')) : NaN;
   const organizationLineSizes = (params.get('lineSizes') ?? '')
     .split(',')
     .map((value) => Number(value.trim()))
     .filter((value) => Number.isFinite(value) && value > 0);
   return new PreviewDesktopClient({
     assistantFirst: true,
+    p3Journey: !['state', 'scenario', 'org', 'lineSizes', 'messages', 'activity'].some(key => params.has(key)),
     recovery: params.get('scenario') === 'recovery',
     state: state === 'empty' || state === 'uninitialized' ? state : 'ready',
     organizationSize: Number.isFinite(organizationSize) && organizationSize > 0 ? organizationSize : undefined,

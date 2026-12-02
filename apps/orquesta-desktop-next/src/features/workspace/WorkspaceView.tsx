@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -32,6 +33,7 @@ import {
 } from 'lucide-react';
 import type { ApplicationStore } from '../../application/store';
 import { AssistantControls } from './AssistantControls';
+import type { OpenChangedFile } from '../thread/ChangedFiles';
 import { ActiveWork, mergeOrchestrationMessages, useOrchestrationRequests } from './OrchestrationActivity';
 import { isP3Specialist } from '../../domain/models';
 import type { ApplicationState, WorkspaceRoute } from '../../application/state';
@@ -502,8 +504,10 @@ function WorkSurface({
   findFile(path: string): void;
 }) {
   const requests = useOrchestrationRequests(state, store);
-  const conversationState = useMemo(() => ({ ...state,
-    messages: mergeOrchestrationMessages(state.messages, requests.items, selectedAgent.id) }), [state, requests.items, selectedAgent.id]);
+  const messages = useMemo(() => mergeOrchestrationMessages(state.messages, requests.items, selectedAgent.id),
+    [state.messages, requests.items, selectedAgent.id]);
+  const conversationState = { ...state, messages };
+  const openChangedFile = useCallback<OpenChangedFile>(({ change }) => findFile(change.path), [findFile]);
   const staleRequests = state.projectedPendingRequests.filter((request) => request.recoveryState === 'stale'
     && (!request.agentId || request.agentId === selectedAgent.id));
   return (
@@ -517,7 +521,8 @@ function WorkSurface({
           store={store}
           locale={locale}
           agentLabel={selectedAgent.displayName}
-          onOpenChangedFile={({ change }) => findFile(change.path)}
+          onOpenChangedFile={openChangedFile}
+          onOpenArtifact={findFile}
           afterMessages={<>
           {staleRequests.map((request) => (
             <div key={request.requestKey} className="thread-stale-notice" role="status">
@@ -1047,6 +1052,12 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
   const [mapSessionStates, setMapSessionStates] = useState<Record<string, OrquestaMapSessionState>>({});
   const [fileTarget, setFileTarget] = useState<{ projectId: string; path: string } | null>(null);
   const snapshot = state.snapshot;
+  const projectId = snapshot?.project.id;
+  const findFile = useCallback((path: string) => {
+    if (!projectId) return;
+    setFileTarget({ projectId, path });
+    store.setRoute('map');
+  }, [projectId, store]);
   const selectedAgent = useMemo(() => snapshot?.agents.find((agent) => agent.id === state.selectedAgentId) ?? snapshot?.agents[0] ?? null, [snapshot, state.selectedAgentId]);
 
   useEffect(() => {
@@ -1300,11 +1311,7 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
         {workLedgerVisible && <WorkLedgerDivider width={workLedgerWidth} locale={locale} onResize={setWorkLedgerWidth} onCommit={commitWorkLedgerWidth} />}
         <main id="main-content" className="execution-workspace route-enter">
           <WorkSurface state={state} store={store} locale={locale} selectedAgent={selectedAgent} selectedAttention={selectedAttention}
-            findFile={path => {
-              if (!snapshot) return;
-              setFileTarget({ projectId: snapshot.project.id, path });
-              store.setRoute('map');
-            }} />
+            findFile={findFile} />
           <div className="ledger-composer-slot">
             {snapshot && <LucaProjectObservation key={snapshot.project.id} snapshot={snapshot} store={store} locale={locale} />}
             <Composer state={state} store={store} locale={locale} guideDismissed={guideDismissed} onDismissGuide={dismissProjectGuide} />

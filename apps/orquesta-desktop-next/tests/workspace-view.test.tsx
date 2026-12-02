@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { App } from '../src/App';
+import { runtimeAuthorityFrom } from '../src/domain/models';
 import type { ConversationActivityCursor, ConversationCursor, ConversationReadCheckpoint, DesktopEvent, HistoryConversationPage, NativeSettings, ProjectBootstrapResult, ProjectSummary, RendererAuthority, RuntimeAuthority, VoiceStatus, WorkflowCatalog, WorkspaceSnapshot } from '../src/domain/models';
 import {
   conversationMessageToThreadMessage,
@@ -10,7 +11,8 @@ import {
 import { VoiceCaptureController, type VoiceCaptureHandle } from '../src/features/conversation/voice-capture';
 import { Composer } from '../src/features/conversation/Composer';
 import { WorkspaceView } from '../src/features/workspace/WorkspaceView';
-import { PreviewDesktopClient, previewSnapshot } from '../src/testing/preview-client';
+import { createPreviewDesktopClient, PreviewDesktopClient, previewSnapshot } from '../src/testing/preview-client';
+import { PREVIEW_REVIEW_MS, PREVIEW_WORK_MS } from '../src/testing/p3-journey';
 import type { NotificationGateway } from '../src/application/notification-coordinator';
 import { createInitialApplicationState, type ApplicationState } from '../src/application/state';
 import type { ApplicationStore } from '../src/application/store';
@@ -27,6 +29,40 @@ test('opens at the assistant without a creation button and separates it from wor
   expect(screen.queryByRole('button', { name: /Start a new discussion|新しい相談を始める/ })).toBeNull();
   expect(screen.getByRole('button', { name: 'Requests and results' })).toBeInTheDocument();
   expect(container.querySelector('.assistant-entry')).toBeNull();
+});
+
+test('P3 preview keeps the handoff and reviewed evidence attached to the right conversations', async () => {
+  const user = userEvent.setup();
+  const client = createPreviewDesktopClient('?preview=1');
+  const authority = runtimeAuthorityFrom((await client.bootstrap()).status)!;
+  await client.sendMessage(authority, {
+    targetAgentId: 'p3-assistant', text: 'この内容で依頼します', attachmentRefs: [],
+    model: null, effort: null, accessMode: 'approval_required', serviceTier: 'standard',
+  });
+  const view = render(<App client={client} browserPreview />);
+  const clock = vi.spyOn(Date, 'now');
+  try {
+    const progress = await screen.findByRole('complementary', { name: 'Active work' });
+    await user.click(within(progress).getByRole('button', { name: /顧客CSVの保存前チェック/ }));
+    expect(await screen.findByRole('article', { name: 'Coordinator message' })).toHaveTextContent('顧客CSVの保存前チェック');
+
+    await user.click(screen.getByRole('button', { name: /画面レビュー担当/ }));
+    expect(await screen.findByText(/取り込み画面の案内や、エラー表示について直接相談できます/)).toBeVisible();
+
+    clock.mockReturnValue(Date.now() + PREVIEW_WORK_MS + PREVIEW_REVIEW_MS);
+    await user.click(screen.getByRole('button', { name: /Assistant Discuss and shape requests/ }));
+    await user.click(screen.getByRole('button', { name: 'MAP' }));
+    await user.click(screen.getByRole('button', { name: 'WORK' }));
+
+    const result = await screen.findByRole('article', { name: 'Coordinator message' });
+    await user.click(within(result).getByText('Artifacts and checks'));
+    expect(within(result).getByRole('button', { name: 'reports/customer-import-preview.md' })).toBeVisible();
+    expect(within(result).getByText(/追加2件、更新1件、エラー1件/)).toBeVisible();
+    expect(screen.queryByText(/取り込み画面の案内や、エラー表示について直接相談できます/)).toBeNull();
+  } finally {
+    clock.mockRestore();
+    view.unmount();
+  }
 });
 
 test('renders the supplied Orquesta symbol in the workspace brand', async () => {
