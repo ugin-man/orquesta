@@ -1,3 +1,4 @@
+import type { AssignmentActivity } from '../contracts/step-evidence';
 import path from 'node:path';
 import { readComposerSelection } from '../shared/composer-capability';
 import { composerCatalog, composerPluginId, composerSkillId, ComposerCapabilityUnavailableError, type ComposerPlugin } from './composer-capabilities';
@@ -54,6 +55,7 @@ export interface CanonicalCodexAdapter {
   startTurn(input: UnknownRecord): Promise<UnknownRecord>;
   steerTurn(input: UnknownRecord): Promise<UnknownRecord>;
   interruptTurn(input: UnknownRecord): Promise<UnknownRecord>;
+  observedTurnActivity?(threadId: string, turnId: string): 'accepted' | 'running' | null;
   readThread(input: UnknownRecord): Promise<UnknownRecord>;
   listComposerPlugins?(input: UnknownRecord): Promise<UnknownRecord>;
   listThreadTurns?(input: UnknownRecord): Promise<UnknownRecord>;
@@ -1046,6 +1048,12 @@ export class DesktopCodexService {
     const response = record(result);
     if (response?.ok === false && response.status === 'unsupported') return;
     requireSuccessfulResult(result, 'setThreadName');
+  }
+
+  async observedTurnActivity(threadId: string, turnId: string): Promise<AssignmentActivity> {
+    // This read must never start or resume a provider connection.
+    const adapter = await this.adapterPromise?.catch(() => null);
+    return adapter?.observedTurnActivity?.(threadId, turnId) ?? 'unconfirmed';
   }
 
   async readTurnStatus(threadId: string, turnId: string): Promise<string | null> {

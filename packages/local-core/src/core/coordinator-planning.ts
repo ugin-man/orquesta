@@ -7,7 +7,7 @@ import { AssistantConversation } from './assistant-conversation';
 import { requestIntake } from './assistant-request-intake';
 import { projectReadTool, readAssistantProject } from './assistant-project-read';
 import { directDecisionReadTool, directDecisionRecordTool, readDirectProjectDecisions } from './direct-project-decisions';
-import { MessageLedger, type MessageDeliveryRecord } from './message-ledger-v2';
+import { assignmentDeliveryActivity, MessageLedger, type MessageDeliveryRecord } from './message-ledger-v2';
 import { SessionBindingResolver, SessionBindingResolutionError } from './session-binding-resolver';
 import { dispatchActionFingerprintForSend, type DesktopCodexService, type DesktopRuntimeSendInput, type PreparedConversation } from './desktop-codex-service';
 import { SpecialistExecution } from './specialist-execution';
@@ -25,7 +25,7 @@ export class CoordinatorContextStore extends RoleContextStore {
 }
 
 type Candidate = { id: string; title: string; specialty: string; model?: string; effort?: string | null; skills?: string[] };
-type Runtime = Pick<DesktopCodexService, 'sendMessage' | 'getRuntimeInfo' | 'readTurnStatus' | 'interruptTurn'> & Partial<Pick<DesktopCodexService, 'getRoleCapabilities' | 'isThreadBusy'>>;
+type Runtime = Pick<DesktopCodexService, 'sendMessage' | 'getRuntimeInfo' | 'readTurnStatus' | 'interruptTurn'> & Partial<Pick<DesktopCodexService, 'getRoleCapabilities' | 'isThreadBusy' | 'observedTurnActivity'>>;
 const terminal = (record: MessageDeliveryRecord | null) => record?.state === 'completed' || record?.state === 'failed';
 
 /** Semantic proposal data lives in request intake; dispatch ownership and recovery
@@ -76,8 +76,11 @@ export class CoordinatorPlanning {
         : proposal ? 'ready' : record?.state === 'failed' || record?.state === 'completed' ? 'failed'
         : !record ? 'queued' : record.state === 'turn_started' || record.state === 'dispatch_accepted' ? 'planning'
         : this.pumping.has(projectId) ? 'planning' : record.state === 'thread_ready' ? 'queued' : 'unknown';
+      const proposalTurnOpen = state === 'ready' && record && !terminal(record);
+      const activity = proposalTurnOpen || ['queued', 'planning', 'unknown'].includes(state)
+        ? await assignmentDeliveryActivity(record, this.runtime.observedTurnActivity?.bind(this.runtime)) : undefined;
       return { ...request, conversation, execution, executionState: execution?.state ?? 'not_dispatched', planning: { intentId: intent.id, requestRevision: intent.request.revision, state,
-        coordinatorAgentId: P3_COORDINATOR_ID, threadId: record?.thread_id ?? null, turnId: record?.turn_id ?? null,
+        activity, coordinatorAgentId: P3_COORDINATOR_ID, threadId: record?.thread_id ?? null, turnId: record?.turn_id ?? null,
         error: state === 'failed' ? record?.error_code ?? 'planning_proposal_missing' : state === 'unknown' ? 'dispatch_outcome_unknown' : null, proposal } };
     }));
   }

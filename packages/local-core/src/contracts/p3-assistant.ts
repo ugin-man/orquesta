@@ -1,3 +1,4 @@
+import type { AssignmentActivity } from './step-evidence';
 import type { AssignmentProposal, SpecialistExecutionFacts } from '@orquesta/business-orchestrator';
 export type { SpecialistExecutionIntent, SpecialistResult, SpecialistRegistration, SpecialistExecutionFacts, SpecialistRevision, SpecialistExecutionData } from '@orquesta/business-orchestrator';
 export type { AssignmentProposal, AssignmentPlanningIntent } from '@orquesta/business-orchestrator';
@@ -78,6 +79,8 @@ export interface AssignmentOutput {
 }
 
 export interface SpecialistExecutionView extends SpecialistExecutionFacts {
+  activity?: AssignmentActivity;
+  activityOwner?: 'specialist' | 'coordinator';
   stepProgress?: import('./step-evidence').StepEvidenceDisplay;
   id: string; state: 'preparing' | 'working' | 'revising' | 'reviewing' | 'completed' | 'needs_revision' | 'failed' | 'unknown' | 'cancelled';
   attempt?: number; haltReason?: 'user_input' | 'legacy';
@@ -88,6 +91,7 @@ export interface AssignmentPlanningView {
   intentId: string;
   requestRevision: number;
   state: 'queued' | 'planning' | 'ready' | 'failed' | 'unknown' | 'superseded';
+  activity?: AssignmentActivity;
   coordinatorAgentId: typeof P3_COORDINATOR_ID;
   threadId: string | null;
   turnId: string | null;

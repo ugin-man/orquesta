@@ -34,7 +34,7 @@ import {
 import type { ApplicationStore } from '../../application/store';
 import { AssistantControls } from './AssistantControls';
 import type { OpenChangedFile } from '../thread/ChangedFiles';
-import { ActiveWork, mergeOrchestrationMessages, useOrchestrationRequests } from './OrchestrationActivity';
+import { ActiveWork, mergeOrchestrationMessages, useOrchestrationRequests, workRows, type WorkRow } from './OrchestrationActivity';
 import { isP3Specialist } from '../../domain/models';
 import type { ApplicationState, WorkspaceRoute } from '../../application/state';
 import {
@@ -203,6 +203,7 @@ function ProjectSidebar({
 
 function WorkLedger({
   state,
+  rows,
   selectedAgentId,
   selectedWorkOrderKey,
   onSelectAgent,
@@ -211,6 +212,7 @@ function WorkLedger({
   locale,
 }: {
   state: ApplicationState;
+  rows: WorkRow[];
   selectedAgentId: string | null;
   selectedWorkOrderKey: string | null;
   onSelectAgent(agentId: string): void;
@@ -242,13 +244,20 @@ function WorkLedger({
       <section className="ledger-group running-group" aria-label={locale === 'ja' ? '作業エージェント' : 'Work agents'}>
         <header><h3>AGENTS</h3><b>{agents.length}</b></header>
         {agents.map((agent) => {
+          const managed = agent.id === 'p3-coordinator' || isP3Specialist(agent.id);
+          const work = rows.find(row => row.target === agent.id);
+          const status = managed ? work?.activity === 'running' ? 'working' : 'standby' : agent.status;
+          const label = managed
+            ? work?.status ?? (isP3Specialist(agent.id) ? (locale === 'ja' ? '登録済み' : 'Registered') : agentStatusCopy('standby', locale))
+            : agentStatusCopy(status, locale);
+          const title = managed ? work?.title : agent.currentTaskTitle;
           const decision = openAttention.find((item) => item.sourceAgentId === agent.id);
           const decisionCopy = decision ? attentionPresentationCopy(decision, locale) : null;
           return <button key={agent.id} type="button" className={`${selectedAgentId === agent.id && !selectedWorkOrderKey ? 'is-selected' : ''}${decision ? ' has-decision' : ''}`} onClick={() => onSelectAgent(agent.id)}>
-            <i className={`ledger-status status-${agent.status}`} aria-hidden="true" />
-            <span><b>{agent.displayName}</b><small>{agentStatusCopy(agent.status, locale)}</small><em>{decisionCopy?.title ?? agent.currentTaskTitle ?? (locale === 'ja' ? '担当待ち' : 'Awaiting assignment')}</em></span>
+            <i className={`ledger-status status-${status}`} aria-hidden="true" />
+            <span><b>{agent.displayName}</b><small>{label}</small><em>{decisionCopy?.title ?? title ?? (locale === 'ja' ? '担当待ち' : 'Awaiting assignment')}</em></span>
             {decision ? <mark>{locale === 'ja' ? '判断待ち' : 'DECISION'}</mark> : null}
-            <time dateTime={agent.lastEvidenceAt ?? undefined}>{compactTime(agent.lastEvidenceAt, locale)}</time>
+            {!managed && <time dateTime={agent.lastEvidenceAt ?? undefined}>{compactTime(agent.lastEvidenceAt, locale)}</time>}
           </button>;
         })}
       </section>
@@ -498,12 +507,15 @@ function WorkSurface({
   selectedAgent,
   selectedAttention,
   findFile,
+  requests,
+  rows,
 }: Pick<WorkspaceViewProps, 'state' | 'store' | 'locale'> & {
   selectedAgent: AgentSummary;
   selectedAttention: AttentionItem | null;
   findFile(path: string): void;
+  requests: ReturnType<typeof useOrchestrationRequests>;
+  rows: WorkRow[];
 }) {
-  const requests = useOrchestrationRequests(state, store);
   const messages = useMemo(() => mergeOrchestrationMessages(state.messages, requests.items, selectedAgent.id),
     [state.messages, requests.items, selectedAgent.id]);
   const conversationState = { ...state, messages };
@@ -514,7 +526,7 @@ function WorkSurface({
     <>
       <section className="execution-conversation" aria-label={locale === 'ja' ? '作業会話' : 'Work conversation'}>
         {(selectedAgent.id === 'p3-assistant' || selectedAgent.id === 'p3-coordinator' || isP3Specialist(selectedAgent.id)) && <AssistantControls key={`${state.snapshot?.project.id}:${selectedAgent.id}`} store={store} locale={locale} agentId={selectedAgent.id} />}
-        <ActiveWork items={requests.items} state={state} store={store} ja={locale === 'ja'} />
+        <ActiveWork rows={rows} state={state} store={store} ja={locale === 'ja'} />
         {requests.error && <p className="work-status-error" role="status">{locale === 'ja' ? '仕事の状況を取得できません。会話は引き続き利用できます。' : 'Work status is unavailable. Chat remains available.'}</p>}
         <ChatSurfaceV2
           state={conversationState}
@@ -1105,6 +1117,8 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
   const projectSurface = selectProjectSurface(projectLifecycle);
   const inactive = projectSurface !== 'ready' || !snapshot || !selectedAgent;
   const renderedRoute = inactive ? 'work' : state.route;
+  const workRequests = useOrchestrationRequests(state, store, !inactive && renderedRoute === 'work');
+  const rows = workRows(workRequests.items, state, workRequests.verified, locale === 'ja');
   useEffect(() => {
     if (renderedRoute !== 'map' || fileTarget?.projectId !== snapshot?.project.id) setFileTarget(null);
     if (renderedRoute !== 'map' || recordTarget?.projectId !== snapshot?.project.id) setRecordTarget(null);
@@ -1329,10 +1343,10 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
         /></div>
       </main>
         : renderedRoute === 'work' ? <>
-        {workLedgerVisible && <WorkLedger state={state} selectedAgentId={selectedAgent.id} selectedWorkOrderKey={selectedWorkOrderKey} onSelectAgent={selectAgent} onSelectWorkOrder={selectWorkOrder} onViewHistory={() => store.setRoute('history')} locale={locale} />}
+        {workLedgerVisible && <WorkLedger rows={rows} state={state} selectedAgentId={selectedAgent.id} selectedWorkOrderKey={selectedWorkOrderKey} onSelectAgent={selectAgent} onSelectWorkOrder={selectWorkOrder} onViewHistory={() => store.setRoute('history')} locale={locale} />}
         {workLedgerVisible && <WorkLedgerDivider width={workLedgerWidth} locale={locale} onResize={setWorkLedgerWidth} onCommit={commitWorkLedgerWidth} />}
         <main id="main-content" className="execution-workspace route-enter">
-          <WorkSurface state={state} store={store} locale={locale} selectedAgent={selectedAgent} selectedAttention={selectedAttention}
+          <WorkSurface requests={workRequests} rows={rows} state={state} store={store} locale={locale} selectedAgent={selectedAgent} selectedAttention={selectedAttention}
             findFile={findFile} />
           <div className="ledger-composer-slot">
             {snapshot && <LucaProjectObservation key={snapshot.project.id} snapshot={snapshot} store={store} locale={locale}

@@ -67,6 +67,7 @@ export interface ApplicationState {
   selectedProjectId: string | null;
   snapshot: WorkspaceSnapshot | null;
   runtimeStatus: RuntimeStatus | null;
+  providerConnectionRevision: number;
   rendererAuthority: RendererAuthority | null;
   settings: NativeSettings | null;
   settingsUpdating: boolean;
@@ -144,6 +145,7 @@ export function createInitialApplicationState(): ApplicationState {
     selectedProjectId: null,
     snapshot: null,
     runtimeStatus: null,
+    providerConnectionRevision: 0,
     rendererAuthority: null,
     settings: null,
     settingsUpdating: false,

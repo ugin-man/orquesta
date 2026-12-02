@@ -2708,6 +2708,7 @@ export class ApplicationStore {
         // Pending-request actionability depends on the live connection, even
         // when the durable conversation has not changed. Reuse its local read;
         // connection metadata does not belong in the history journal.
+        this.#set({ providerConnectionRevision: this.#state.providerConnectionRevision + 1 });
         const selected = this.#state.selectedAgentId;
         const support = this.#state.supportAgentId;
         if (selected) void this.loadConversation(selected);

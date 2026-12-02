@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { AssignmentPlan, requestInFlight } from '../src/features/workspace/AssignmentPlan';
-import { ActiveWork, mergeOrchestrationMessages } from '../src/features/workspace/OrchestrationActivity';
+import { ActiveWork, mergeOrchestrationMessages, workRows } from '../src/features/workspace/OrchestrationActivity';
 import type { ApplicationState } from '../src/application/state';
 import { AssistantControls } from '../src/features/workspace/AssistantControls';
 import type { ApplicationStore } from '../src/application/store';
@@ -11,6 +11,9 @@ const item: AssistantRequestItem = { id: 'REQ-123', revision: 1, title: '空フ�
     proposal: { summary: '作成して空であることを確認する', acceptanceCriteria: ['サイズが0バイト'], openQuestions: [],
       specialists: [{ id: 'files', title: 'ファイル担当', specialty: 'ファイル作成と確認', existingAgentId: null, model: null, effort: null, contextRefs: [], requiredSkills: [], requiredTools: ['file write'] }],
       steps: [{ id: 'create', title: '作成とサイズ確認', description: 'empty.txt を作って読み返す', specialistId: 'files', dependsOn: [] }] } } };
+const state = { snapshot: { agents: [
+  { id: 'p3-assistant' }, { id: 'p3-coordinator', displayName: '統括者' },
+] } } as ApplicationState;
 beforeEach(() => { HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); }; HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); }; });
 afterEach(cleanup);
 test('active work shows at most three rows plus overflow, never a completed or withdrawn request', () => {
@@ -18,7 +21,7 @@ test('active work shows at most three rows plus overflow, never a completed or w
   const completed = { ...item, title: '完了済み', executionMode: 'execute' as const, execution: { id: 'done', state: 'completed' as const } };
   expect(requestInFlight(completed)).toBe(false);
   expect(requestInFlight({ ...active[0], status: 'withdrawn' })).toBe(false);
-  render(<ActiveWork items={[...active, completed]} state={{ snapshot: { agents: [{ id: 'p3-assistant' }] } } as ApplicationState} store={{ selectAgent: vi.fn() } as unknown as ApplicationStore} ja />);
+  render(<ActiveWork rows={workRows([...active, completed], state, true, true)} state={state} store={{ selectAgent: vi.fn() } as unknown as ApplicationStore} ja />);
   expect(screen.getByText('その他 2 件').closest('details')).not.toHaveAttribute('open');
   expect(document.querySelectorAll('.active-work-stack > button')).toHaveLength(3);
   expect(screen.queryByText('完了済み')).toBeNull();
@@ -39,10 +42,10 @@ test('handoffs are separate from human messages and historical completion has st
 });
 
 test('a correction stays active, while exhausted revisions leave the active stack and review JSON stays readable', () => {
-  const revising = { ...item, executionMode: 'execute' as const, execution: { id: 'work', state: 'revising' as const, attempt: 1, maxRevisions: 2 } };
+  const revising = { ...item, executionMode: 'execute' as const, execution: { id: 'work', state: 'revising' as const, activity: 'running' as const, attempt: 1, maxRevisions: 2 } };
   expect(requestInFlight(revising)).toBe(true);
   expect(requestInFlight({ ...revising, execution: { ...revising.execution, state: 'needs_revision' } })).toBe(false);
-  render(<ActiveWork items={[revising]} state={{ snapshot: { agents: [{ id: 'p3-assistant' }] } } as ApplicationState} store={{ selectAgent: vi.fn() } as unknown as ApplicationStore} ja />);
+  render(<ActiveWork rows={workRows([revising], state, true, true)} state={state} store={{ selectAgent: vi.fn() } as unknown as ApplicationStore} ja />);
   expect(screen.getByText('修正中 · 1回目')).toBeInTheDocument();
   const review = { accepted: false, summary: 'c.txt を追加してください', revisionInstructions: 'c.txt に three を保存する' };
   const requests = [{ ...revising, conversation: [{ id: 'handoff:work:review', targetAgentId: 'p3-coordinator', senderAgentId: 'p3-specialist-123456abcdef-1',

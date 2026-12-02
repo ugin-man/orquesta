@@ -1,9 +1,28 @@
+import type { AssignmentActivity } from '../../../../../packages/local-core/src/contracts/step-evidence';
 import type { AssistantRequestItem } from '../../domain/models';
 import { WorkEvidence } from './WorkEvidence';
 import './assignment-plan.css';
 
-export const requestInFlight = (item: AssistantRequestItem) => Boolean(item.status === 'confirmed' && item.planning && (['queued', 'planning', 'unknown'].includes(item.planning.state)
-  || (item.executionMode === 'execute' && item.planning.state === 'ready' && (!item.execution || ['preparing', 'working', 'revising', 'reviewing', 'unknown'].includes(item.execution.state)))));
+export function assignmentActivityCopy(activity: AssignmentActivity, phase: 'work' | 'plan' | 'review' | 'revision', ja: boolean): string {
+  switch (activity) {
+    case 'queued': return phase === 'review' ? (ja ? '結果確認待ち' : 'Awaiting review')
+      : ja ? '受付済み・開始待ち' : 'Received · waiting to start';
+    case 'accepted': return ja ? '実行受理・開始待ち' : 'Turn accepted · waiting to start';
+    case 'settling': return ja ? '実行終了・反映待ち' : 'Turn ended · syncing result';
+    case 'unconfirmed': return ja ? '実行状況を確認中' : 'Checking execution status';
+    case 'running': return phase === 'review' ? (ja ? '結果確認中' : 'Reviewing')
+      : phase === 'plan' ? (ja ? '担当案を作成中' : 'Planning')
+      : phase === 'revision' ? (ja ? '修正中' : 'Revising') : (ja ? '作業中' : 'Working');
+  }
+}
+
+export function requestInFlight(item: AssistantRequestItem): boolean {
+  if (item.status !== 'confirmed') return false;
+  if (item.planning && ['queued', 'planning', 'unknown'].includes(item.planning.state)) return true;
+  if (!item.execution && item.planning?.state === 'ready' && (item.planning.activity === 'running' || item.planning.activity === 'accepted')) return true;
+  return item.executionMode === 'execute' && (!item.planning || item.planning.state === 'ready')
+    && (!item.execution || ['preparing', 'working', 'revising', 'reviewing', 'unknown'].includes(item.execution.state));
+}
 
 export function AssignmentPlan({ item, ja }: { item: AssistantRequestItem; ja: boolean }) {
   const planning = item.planning;
@@ -12,7 +31,7 @@ export function AssignmentPlan({ item, ja }: { item: AssistantRequestItem; ja: b
     : { queued: 'Queued for coordinator', planning: 'Coordinator is preparing a proposal', ready: 'Assignment proposal ready', failed: 'No proposal received', unknown: 'Dispatch outcome is unknown. No duplicate has been sent.', superseded: 'This proposal belongs to an older request revision' };
   const proposal = planning.proposal;
   return <section className="assignment-plan" data-state={planning.state} aria-label={ja ? '担当案' : 'Assignment proposal'}>
-    <p className="assignment-plan-state" role="status">{labels[planning.state]}</p>
+    <p className="assignment-plan-state" role="status">{planning.activity ? assignmentActivityCopy(planning.activity, 'plan', ja) : labels[planning.state]}</p>
     {item.execution && <ExecutionResult item={item} ja={ja} />}
     {proposal && <details><summary>{ja ? '担当案を見る' : 'View assignment proposal'}</summary>
       <p>{proposal.summary}</p>
@@ -49,14 +68,16 @@ export function ExecutionResult({ item, ja }: { item: AssistantRequestItem; ja: 
     const stepLabels = { ...labels, queued: ja ? '着手待ち' : 'Queued' };
     return <><details className="execution-step-progress"><summary>{ja ? `${total} 工程のうち ${counts.completed} 件を確認済み` : `${counts.completed} of ${total} steps reviewed`}</summary>
       <ol className="assignment-steps">{steps.map(step => <li key={step.stepId}>
-        <strong>{step.taskTitle}</strong><span>{step.specialistLabel} · {stepLabels[step.status]}</span>
+        <strong>{step.taskTitle}</strong><span>{step.specialistLabel} · {step.activity && !['completed', 'needs_revision', 'failed', 'cancelled'].includes(step.status)
+          ? assignmentActivityCopy(step.activity, step.activityOwner === 'coordinator' ? 'review' : step.status === 'revising' ? 'revision' : 'work', ja) : stepLabels[step.status]}</span>
         {step.result && <p>{step.result}</p>}
       </li>)}</ol>
     </details><WorkEvidence work={work} ja={ja} /></>;
   }
   const summary = work.review?.summary ?? work.failure?.error ?? work.cancelled?.reason;
   return <section className="execution-result" aria-label={ja ? '作業結果' : 'Work result'}>
-    <p className="assignment-plan-state" role="status">{labels[work.state]}{work.registered && <> · {work.registered.title}</>}</p>
+    <p className="assignment-plan-state" role="status">{work.activity && !['completed', 'needs_revision', 'failed', 'cancelled'].includes(work.state)
+      ? assignmentActivityCopy(work.activity, work.activityOwner === 'coordinator' ? 'review' : work.state === 'revising' ? 'revision' : 'work', ja) : labels[work.state]}{work.registered && <> · {work.registered.title}</>}</p>
     {summary && <p>{summary}</p>}
     {!work.review && work.result?.summary && <p>{work.result.summary}</p>}
     <WorkEvidence work={work} ja={ja} />
