@@ -1,3 +1,4 @@
+import { DECISION_RECEIPT_KIND } from './decision-delivery-data';
 import { createHash } from 'node:crypto';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -155,37 +156,46 @@ function projectMap(documents: RepositoryDocuments, projectId: string) {
       return [{ path: sourceRef, kind: 'file' as const }];
     })
     .sort((left, right) => left.path.localeCompare(right.path));
-  const activities = (Array.isArray(documents.projectActivities) ? documents.projectActivities : [])
-    .flatMap((value) => {
-      const entry = object(value);
-      const id = string(entry?.id);
-      const title = string(entry?.title);
-      if (!entry || !id || !title || (entry.project_id !== undefined && entry.project_id !== projectId)) return [];
-      const source = object(entry.source ?? entry.source_ref);
-      const author = entry.author ?? entry.agent;
-      const causalLinks = rows(entry, 'causal_links');
-      const references = (relationship: string) => causalLinks
-        .filter(link => string(link.relationship) === relationship)
-        .flatMap(link => string(link.activity_id) ?? []);
-      const details = string(entry.details);
-      const createdAt = string(entry.created_at);
-      return [{
-        id, kind: string(entry.kind) ?? 'record', title,
-        source: string(source?.message_ref) ?? string(source?.conversation_ref),
-        actor: string(author) ?? string(object(author)?.agent_id), evidenceRefs: stringArray(entry.evidence_refs),
-        links: rows(entry, 'links').flatMap(link => {
-          const href = string(link.href);
-          const label = string(link.label);
-          return href && label && /^https?:\/\//i.test(href) ? [{ label, href }] : [];
-        }),
-        planStatus: string(entry.plan_status),
-        supersedes: references('supersedes'),
-        adopts: references('adopts'),
-        related: references('related'),
-        ...(details ? { details } : {}),
-        createdAt
-      }];
-    })
+  const activityRecords = Array.isArray(documents.projectActivities) ? documents.projectActivities : [];
+  const receipts = new Map(activityRecords.flatMap(value => {
+    const row = object(value);
+    const decisionId = string(row?.decision_id);
+    return row?.kind === DECISION_RECEIPT_KIND && row.project_id === projectId && decisionId ? [[decisionId, row] as const] : [];
+  }));
+  const activities = activityRecords.flatMap((value) => {
+    const entry = object(value);
+    const id = string(entry?.id);
+    const title = string(entry?.title);
+    if (!entry || !id || !title || entry.kind === DECISION_RECEIPT_KIND || (entry.project_id !== undefined && entry.project_id !== projectId)) return [];
+    const source = object(entry.source ?? entry.source_ref);
+    const author = entry.author ?? entry.agent;
+    const causalLinks = rows(entry, 'causal_links');
+    const references = (relationship: string) => causalLinks
+      .filter(link => string(link.relationship) === relationship)
+      .flatMap(link => string(link.activity_id) ?? []);
+    const details = string(entry.details);
+    const createdAt = string(entry.created_at);
+    const quote = string(object(entry.coordinator_delivery)?.quote);
+    const receipt = receipts.get(id);
+    const status = receipt?.status === 'received' ? 'received' as const : receipt?.status === 'failed' ? 'failed' as const : 'pending' as const;
+    return [{
+      id, kind: string(entry.kind) ?? 'record', title,
+      source: string(source?.message_ref) ?? string(source?.conversation_ref),
+      actor: string(author) ?? string(object(author)?.agent_id), evidenceRefs: stringArray(entry.evidence_refs),
+      links: rows(entry, 'links').flatMap(link => {
+        const href = string(link.href);
+        const label = string(link.label);
+        return href && label && /^https?:\/\//i.test(href) ? [{ label, href }] : [];
+      }),
+      planStatus: string(entry.plan_status),
+      supersedes: references('supersedes'),
+      adopts: references('adopts'),
+      related: references('related'),
+      ...(details ? { details } : {}),
+      ...(quote ? { coordinatorDelivery: { status, quote, summary: status === 'received' ? string(receipt?.summary) : null } } : {}),
+      createdAt
+    }];
+  })
     .sort((left, right) => (left.createdAt ?? '').localeCompare(right.createdAt ?? '') || left.id.localeCompare(right.id));
   return {
     files,

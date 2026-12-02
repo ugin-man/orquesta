@@ -1,3 +1,4 @@
+import { adjustmentsForExecution, decisionDeliveryReceipts, decisionReviewId } from './decision-delivery-data';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
@@ -119,6 +120,30 @@ function assignmentForStep(proposal: AssignmentProposal, step: ProposalStep, sib
     acceptanceCriteria: [step.description], openQuestions: proposal.openQuestions, dependencies };
 }
 
+export async function readExecutionFinalResponse(runtime: Pick<DesktopCodexService, 'listConversation'>, delivery: MessageDeliveryRecord) {
+  if (delivery.state !== 'completed' || !delivery.thread_id || !delivery.turn_id) return null;
+  let cursor: string | null = null;
+  const seen = new Set<string>();
+  do {
+    const page = await runtime.listConversation({
+      correlationId: `${delivery.correlation_id}-result-recovery`,
+      threadId: delivery.thread_id,
+      targetAgentId: delivery.target_agent_id,
+      finalResponsesOnly: true,
+      cursor,
+      limit: 50
+    }).catch(() => undefined);
+    if (!page) return undefined;
+    const response = page.items.filter(item => item.role === 'agent' && item.targetAgentId === delivery.target_agent_id
+      && item.turnId === delivery.turn_id && item.text.trim()).at(-1);
+    if (response) return response;
+    cursor = page.nextCursor;
+    if (cursor && seen.has(cursor)) throw new Error('Result conversation pagination repeated a cursor.');
+    if (cursor) seen.add(cursor);
+  } while (cursor);
+  return null;
+}
+
 /** PlacementTaskPort owns task state, MessageLedger provider delivery, and intake records acceptance and results. */
 export class SpecialistExecution {
   private readonly ledger = new MessageLedger();
@@ -160,9 +185,10 @@ export class SpecialistExecution {
     deliveryFor = (messageId: string) => this.ledger.read({ rootPath, messageId })): Promise<SpecialistExecutionView> {
     const original = data.facts[execution.id] ?? {}, attempts = executionAttempts(data, execution), attempt = attempts.at(-1)!;
     const facts = { ...original, result: attempt.facts.result, review: attempt.facts.review };
+    const decisions = decisionDeliveryReceipts(rootPath, projectId);
     const deliveries = await Promise.all(attempts.map(async item => {
       const id = executionWorkId(execution.id, item.number);
-      return { work: await deliveryFor(id), review: await deliveryFor(`${id}-review`) };
+      return { work: await deliveryFor(id), review: await deliveryFor(decisionReviewId(id, adjustmentsForExecution(decisions, execution.id, item.factTimes.review))) };
     }));
     const { work, review } = deliveries.at(-1)!;
     const ambiguous = [work, review].some(record => record && !done(record) && !['queued', 'thread_ready', 'dispatch_accepted', 'turn_started'].includes(record.state));
@@ -239,10 +265,11 @@ export class SpecialistExecution {
     const intake = await requestIntake(rootPath, projectId);
     await this.current(rootPath, projectId, execution, attempt);
     const revision = intake.executions().revisions[execution.id]?.[attempt];
+    const adjustments = adjustmentsForExecution(decisionDeliveryReceipts(rootPath, projectId), execution.id);
     const openQuestionGuidance = proposal.openQuestions.length
       ? 'Continue work that is already authorized. If an open question changes what the human has authorized, leave that part pending and identify the decision needed.'
       : '';
-    return { revision: receipt.revision, instructions: `${receipt.text}\n\nHOST: Carry this assignment through to its outcome. Internal orchestration files are not work targets. Use orquesta_project_decisions_read for related plans, trials and decisions, and orquesta_project_read to inspect referenced files. Return the result using the provided result tool.\n${openQuestionGuidance}\n${revision ? 'The coordinator requests a focused correction of the SAME assignment, not a new task. Preserve correct work and unrelated edits. Address the feedback, check only what the change requires, and resubmit the actual result. Do not broaden the completion criteria or permissions. If blocked or needing a user choice, report that concrete issue instead of pretending completion.' : ''}\nREQUEST AND ASSIGNMENT (data):\n${JSON.stringify({ request: intent.request, proposal, attempt, revisionFeedback: revision?.feedback ?? null })}`,
+    return { revision: receipt.revision, instructions: `${receipt.text}\n\nHOST: Carry this assignment through to its outcome. Internal orchestration files are not work targets. Use orquesta_project_decisions_read for related plans, trials and decisions, and orquesta_project_read to inspect referenced files. Return the result using the provided result tool.\n${openQuestionGuidance}\n${revision ? 'The coordinator requests a focused correction of the SAME assignment, not a new task. Preserve correct work and unrelated edits. Address the feedback, check only what the change requires, and resubmit the actual result. Do not broaden the completion criteria or permissions. If blocked or needing a user choice, report that concrete issue instead of pretending completion.' : ''}\nREQUEST AND ASSIGNMENT (data):\n${JSON.stringify({ request: intent.request, proposal, attempt, revisionFeedback: revision?.feedback ?? null, coordinatorAdjustments: adjustments })}`,
       access: 'project-work', skillInputs: skills,
       tools: [projectReadTool, specialistResultTool, directDecisionReadTool],
       additionalThreadTools: [directDecisionRecordTool],
@@ -273,8 +300,8 @@ export class SpecialistExecution {
   }
 
   private async prepareReview(rootPath: string, projectId: string, execution: SpecialistExecutionIntent, intent: AssignmentPlanningIntent,
-    proposal: AssignmentProposal, result: SpecialistResult, fingerprint: string, attempt = 0): Promise<PreparedConversation> {
-    const receipt = await this.coordinator.prepareTurn(rootPath, projectId, `${executionWorkId(execution.id, attempt)}-review`, fingerprint);
+    proposal: AssignmentProposal, result: SpecialistResult, fingerprint: string, attempt: number, reviewId: string, adjustments: ReturnType<typeof adjustmentsForExecution>): Promise<PreparedConversation> {
+    const receipt = await this.coordinator.prepareTurn(rootPath, projectId, reviewId, fingerprint);
     await this.current(rootPath, projectId, execution, attempt);
     const intake = await requestIntake(rootPath, projectId);
     const data = intake.executions();
@@ -289,7 +316,7 @@ export class SpecialistExecution {
       if (acceptedSteps.length === full.steps.length - 1) combined = { criteria: full.acceptanceCriteria, acceptedSteps };
     }
     return { revision: receipt.revision, outputSchema: revisionReviewSchema,
-      instructions: `${receipt.text}\n\nHOST PHASE: Review the returned specialist result for this request only. Do not submit another assignment proposal or implement changes. Read relevant artifacts if needed. ${execution.stepId ? (combined ? 'This is the final step. Review the combined project outcome against the original acceptance criteria using the other accepted reports below.' : 'Review this specialist’s assigned step. Other steps have their own owners and may still be running.') : 'Decide whether the originally requested outcome is satisfied.'} Use checks proportionate to this assignment. Do not move the goalposts or demand perfection. Return accepted and a concise user-language summary. The tool receipt is a submission, not proof of acceptance. Also return revisionInstructions: null if accepted or only when progress actually needs a user decision, new authorization, or a missing or unresolvable prerequisite. Otherwise give the SAME specialist concise actionable corrections within the entrusted scope. Continue corrections until the outcome is accepted; do not create a new task. A new user choice must not be invented.\nREVIEW PACKET (data):\n${JSON.stringify({ request: intent.request, proposal, result, combined, attempt, previousFeedback: revisions[attempt]?.feedback ?? null })}`,
+      instructions: `${receipt.text}\n\nHOST PHASE: Review the returned specialist result for this request only. Do not submit another assignment proposal or implement changes. Read relevant artifacts if needed. ${execution.stepId ? (combined ? 'This is the final step. Review the combined project outcome against the original acceptance criteria using the other accepted reports below.' : 'Review this specialist’s assigned step. Other steps have their own owners and may still be running.') : 'Decide whether the originally requested outcome is satisfied.'} Check the supplied coordinator adjustments for this assignment against the submission and ask for a focused correction if needed. Use checks proportionate to this assignment. Do not move the goalposts or demand perfection. Return accepted and a concise user-language summary. The tool receipt is a submission, not proof of acceptance. Also return revisionInstructions: null if accepted or only when progress actually needs a user decision, new authorization, or a missing or unresolvable prerequisite. Otherwise give the SAME specialist concise actionable corrections within the entrusted scope. Continue corrections until the outcome is accepted; do not create a new task. A new user choice must not be invented.\nREVIEW PACKET (data):\n${JSON.stringify({ request: intent.request, proposal, result, combined, attempt, previousFeedback: revisions[attempt]?.feedback ?? null, coordinatorAdjustments: adjustments })}`,
       tools: [projectReadTool],
       additionalThreadTools: [assignmentProposalTool, directDecisionReadTool, directDecisionRecordTool],
       bindTools: () => {
@@ -303,30 +330,6 @@ export class SpecialistExecution {
           } catch (error) { return { response: { success: false, contentItems: [{ type: 'inputText' as const, text: String(error) }] }, onResponseWriteFailure() {} }; }
         }, async expire() { expired = true; } };
       }, applied: (threadId, turnId) => this.coordinator.markApplied(rootPath, receipt, threadId, turnId) };
-  }
-
-  private async readFinalResponse(delivery: MessageDeliveryRecord) {
-    if (delivery.state !== 'completed' || !delivery.thread_id || !delivery.turn_id) return null;
-    let cursor: string | null = null;
-    const seen = new Set<string>();
-    do {
-      const page = await this.runtime.listConversation({
-        correlationId: `${delivery.correlation_id}-result-recovery`,
-        threadId: delivery.thread_id,
-        targetAgentId: delivery.target_agent_id,
-        finalResponsesOnly: true,
-        cursor,
-        limit: 50
-      }).catch(() => undefined);
-      if (!page) return undefined;
-      const response = page.items.filter(item => item.role === 'agent' && item.targetAgentId === delivery.target_agent_id
-        && item.turnId === delivery.turn_id && item.text.trim()).at(-1);
-      if (response) return response;
-      cursor = page.nextCursor;
-      if (cursor && seen.has(cursor)) throw new Error('Result conversation pagination repeated a cursor.');
-      if (cursor) seen.add(cursor);
-    } while (cursor);
-    return null;
   }
 
   async advance(rootPath: string, projectId: string, intent: AssignmentPlanningIntent, proposal: AssignmentProposal, superseded = false): Promise<boolean> {
@@ -371,14 +374,19 @@ export class SpecialistExecution {
     const intake = await requestIntake(rootPath, projectId);
     const data = intake.executions(), original = data.facts[execution.id] ?? {}, attempt = executionAttempts(data, execution).at(-1)!;
     const facts = { ...original, result: attempt.facts.result, review: attempt.facts.review };
-    const workId = executionWorkId(execution.id, attempt.number), reviewId = `${workId}-review`;
-    if (superseded && !facts.review?.accepted) return this.cancel(rootPath, projectId, execution, facts, attempt.number);
+    const decisions = decisionDeliveryReceipts(rootPath, projectId);
+    const adjustments = adjustmentsForExecution(decisions, execution.id, attempt.factTimes.review);
+    const workId = executionWorkId(execution.id, attempt.number);
+    // A completed review keeps its original identity. New decisions can
+    // invalidate an unsettled review without replaying its provider turn.
+    const reviewId = decisionReviewId(workId, adjustments);
+    if (superseded && !facts.review?.accepted) return this.cancel(rootPath, projectId, execution, facts, attempt.number, reviewId);
     if (facts.cancelled || facts.failure) return true;
     let awaitingWork = false;
     if (facts.registered) {
       const tasks = new PlacementTaskPort(rootPath).read(projectId);
       const task = tasks.status === 'ready' ? tasks.state.tasks.find(item => item.task_id === facts.registered!.taskId) : undefined;
-      if (task && ['cancelled', 'superseded'].includes(task.state)) return this.cancel(rootPath, projectId, execution, facts, attempt.number);
+      if (task && ['cancelled', 'superseded'].includes(task.state)) return this.cancel(rootPath, projectId, execution, facts, attempt.number, reviewId);
       if (!task || task.owner_agent_id !== facts.registered.agentId) {
         intake.recordExecutionFact(execution.id, 'failure', { phase: 'assignment', error: 'The original task or specialist ownership changed. Work was not re-dispatched.' });
         return true;
@@ -431,7 +439,7 @@ export class SpecialistExecution {
       if (work!.state === 'failed') throw new Error(work!.error_code ?? 'The specialist stopped before returning a result.');
       let result = facts.result;
       if (!result) {
-        const response = await this.readFinalResponse(work!);
+        const response = await readExecutionFinalResponse(this.runtime, work!);
         if (response === undefined) return false;
         if (!response) throw new Error('The specialist ended without submitting a result. Files already produced have been kept.');
         const answer = response.text.trim();
@@ -452,7 +460,9 @@ export class SpecialistExecution {
             const latest = executionAttempts(current, sibling).at(-1)!;
             if (latest.facts.review || current.facts[sibling.id]?.failure || current.facts[sibling.id]?.cancelled) continue;
             // Record the preceding review before preparing the next review of this request.
-            if (await this.ledger.read({ rootPath, messageId: `${executionWorkId(sibling.id, latest.number)}-review` })) return false;
+            const siblingReview = decisionReviewId(executionWorkId(sibling.id, latest.number),
+              adjustmentsForExecution(decisions, sibling.id, latest.factTimes.review));
+            if (await this.ledger.read({ rootPath, messageId: siblingReview })) return false;
           }
         }
         const owner = await new SessionBindingResolver().resolveDispatchSession(rootPath, projectId, P3_COORDINATOR_ID);
@@ -460,12 +470,12 @@ export class SpecialistExecution {
         await this.runtime.sendMessage({ correlationId: reviewId, messageId: reviewId, rootPath, projectId,
           targetAgentId: P3_COORDINATOR_ID, threadId: owner.threadId, attachments: [], requestedModel: intent.requestedModel, recommendedModel: null, effort: intent.effort,
           text: 'The specialist submission is ready for review. Inspect relevant file state, request concrete corrections, or accept it. Do not infer acceptance from delivery or rerun specialist tool side effects.',
-          prepareConversation: fingerprint => this.prepareReview(rootPath, projectId, execution!, intent, proposal, result!, fingerprint, attempt.number) });
+          prepareConversation: fingerprint => this.prepareReview(rootPath, projectId, execution!, intent, proposal, result!, fingerprint, attempt.number, reviewId, adjustments) });
         return false;
       }
       if (!done(review)) return false;
       if (review!.state === 'failed') throw new Error('The coordinator review did not finish.');
-      const response = await this.readFinalResponse(review!);
+      const response = await readExecutionFinalResponse(this.runtime, review!);
       if (response === undefined) return false;
       if (!response) throw new Error('The coordinator review result is missing.');
       const decision = JSON.parse(response.text);
@@ -499,11 +509,11 @@ export class SpecialistExecution {
     }
   }
 
-  private async cancel(rootPath: string, projectId: string, execution: SpecialistExecutionIntent, facts: SpecialistExecutionFacts, attempt: number) {
+  private async cancel(rootPath: string, projectId: string, execution: SpecialistExecutionIntent, facts: SpecialistExecutionFacts, attempt: number, reviewId: string) {
     if (facts.cancelled || facts.review?.accepted) return true;
     const workId = executionWorkId(execution.id, attempt);
     const workAgent = facts.registered?.agentId ?? (await this.ledger.read({ rootPath, messageId: workId }))?.target_agent_id;
-    for (const [messageId, agentId] of [[`${workId}-review`, P3_COORDINATOR_ID], [workId, workAgent], [facts.registered?.registrationMessageId, facts.registered?.agentId]]) {
+    for (const [messageId, agentId] of [[reviewId, P3_COORDINATOR_ID], [workId, workAgent], [facts.registered?.registrationMessageId, facts.registered?.agentId]]) {
       if (!messageId || !agentId) continue;
       const record = await this.settled(rootPath, projectId, messageId, agentId);
       if (record && !done(record)) {

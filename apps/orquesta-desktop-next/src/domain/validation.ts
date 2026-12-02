@@ -602,6 +602,8 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
     )) : [],
     activities: Array.isArray(value.projectMap.activities) ? value.projectMap.activities.filter(isRecord).slice(-4_096).flatMap((entry) => {
       if (!nonEmptyText(entry.id, 256) || !nonEmptyText(entry.kind, 128) || !nonEmptyText(entry.title, 1_024)) return [];
+      const delivery = isRecord(entry.coordinatorDelivery) ? entry.coordinatorDelivery : null;
+      const status = delivery?.status;
       return [{
         id: entry.id,
         kind: entry.kind,
@@ -614,6 +616,8 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
           nonEmptyText(link.label, 256) && nonEmptyText(link.href, 4_096) && /^https?:\/\//i.test(link.href)
             ? [{ label: link.label, href: link.href }] : []
         )) : [],
+        ...(delivery && (status === 'pending' || status === 'received' || status === 'failed') && nonEmptyText(delivery.quote, 2000)
+          ? { coordinatorDelivery: { status, quote: delivery.quote, summary: nonEmptyText(delivery.summary, 1000) ? delivery.summary : null } } : {}),
         planStatus: typeof entry.planStatus === 'string' ? entry.planStatus : null,
         supersedes: Array.isArray(entry.supersedes) ? entry.supersedes.filter((item): item is string => typeof item === 'string').slice(0, 256) : [],
         ...(nonEmptyText(entry.details, 4_000) ? { details: entry.details } : {}),

@@ -259,6 +259,7 @@ export interface ProjectActivityLink {
 }
 
 export interface ProjectActivityEntry {
+  coordinatorDelivery?: { status: 'pending' | 'received' | 'failed'; quote: string; summary: string | null };
   id: string;
   createdAt?: string | null;
   kind: string;

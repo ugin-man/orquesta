@@ -1,3 +1,5 @@
+import { SpecialistDecisionDelivery } from './specialist-decision-delivery';
+import { adjustmentsForExecution, decisionDeliveryReceipts, decisionReviewId } from './decision-delivery-data';
 import { assignmentProposalTool } from './assignment-proposal-tool';
 import business from '@orquesta/business-orchestrator';
 import { P3_COORDINATOR_ID, type AssistantRequestItem, type AssignmentPlanningIntent, type AssignmentPlanningStart,
@@ -25,7 +27,7 @@ export class CoordinatorContextStore extends RoleContextStore {
 }
 
 type Candidate = { id: string; title: string; specialty: string; model?: string; effort?: string | null; skills?: string[] };
-type Runtime = Pick<DesktopCodexService, 'sendMessage' | 'getRuntimeInfo' | 'readTurnStatus' | 'interruptTurn'> & Partial<Pick<DesktopCodexService, 'getRoleCapabilities' | 'isThreadBusy'>>;
+type Runtime = Pick<DesktopCodexService, 'sendMessage' | 'getRuntimeInfo' | 'readTurnStatus' | 'interruptTurn'> & Partial<Pick<DesktopCodexService, 'getRoleCapabilities' | 'isThreadBusy' | 'reconcileDispatch' | 'listConversation'>>;
 const terminal = (record: MessageDeliveryRecord | null) => record?.state === 'completed' || record?.state === 'failed';
 
 /** Semantic proposal data lives in request intake; dispatch ownership and recovery
@@ -37,10 +39,12 @@ export class CoordinatorPlanning {
   private readonly sessions = new SessionBindingResolver();
   private readonly pumping = new Set<string>();
   private readonly execution: SpecialistExecution | null;
+  private readonly decisionDelivery: SpecialistDecisionDelivery;
   constructor(private readonly runtime: Runtime,
     private readonly candidates: (projectId: string) => Candidate[] | Promise<Candidate[]> = () => [],
     private readonly changed: () => Promise<unknown> = async () => {}, operationRoot?: () => string) {
       this.execution = operationRoot ? new SpecialistExecution(runtime as DesktopCodexService, operationRoot, this.contexts) : null;
+    this.decisionDelivery = new SpecialistDecisionDelivery(runtime, this.contexts, this.changed);
     }
 
   async list(rootPath: string, projectId: string): Promise<AssistantRequestItem[]> {
@@ -54,6 +58,7 @@ export class CoordinatorPlanning {
       }
       return receipt;
     };
+    const decisions = decisionDeliveryReceipts(rootPath, projectId);
     const views = new Map<string, ReturnType<SpecialistExecution['view']>>();
     const viewFor = (intentId: string, executionId?: string) => {
       const key = executionId ?? intentId;
@@ -65,7 +70,8 @@ export class CoordinatorPlanning {
       return view;
     };
     return Promise.all(snapshot.requests.map(async request => {
-      const conversation = await orchestrationConversation(request, snapshot, deliveryFor, viewFor);
+      const conversation = await orchestrationConversation(request, snapshot, deliveryFor, viewFor,
+        (workId, executionId, reviewedAt) => decisionReviewId(workId, adjustmentsForExecution(decisions, executionId, reviewedAt)));
       const intent = data.intents.filter(item => item.request.id === request.id).at(-1);
       if (!intent) return { ...request, planning: null, conversation };
       const record = await deliveryFor(intent.id);
@@ -126,11 +132,13 @@ export class CoordinatorPlanning {
     if (this.pumping.has(projectId)) return false;
     this.pumping.add(projectId);
     try {
+      const decisionDelivery = await this.decisionDelivery.pump(rootPath, projectId);
+      if (decisionDelivery === 'coordinator_busy') return true;
       while (true) {
       const intake = await requestIntake(rootPath, projectId), data = intake.planning();
       let candidate: AssignmentPlanningIntent | undefined;
       let coordinatorBusy = false;
-      let pending = false;
+      let pending = decisionDelivery === 'awaiting_evidence';
       for (const intent of data.intents) {
         let record = await this.ledger.read({ rootPath, messageId: intent.id });
         this.assertRecord(record, projectId);
