@@ -1,3 +1,5 @@
+import type { SpecialistResult } from '@orquesta/business-orchestrator';
+
 export type StepStatus =
   | 'queued'
   | 'preparing'
@@ -19,6 +21,7 @@ export interface StepEvidence {
   readonly agentId?: string;
   readonly status: StepStatus;
   readonly result?: string | null;
+  readonly evidence?: Pick<SpecialistResult, 'artifacts' | 'checks'>;
 }
 
 export interface StepEvidenceDisplay {

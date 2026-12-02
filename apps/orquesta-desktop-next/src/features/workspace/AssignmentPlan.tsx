@@ -1,4 +1,5 @@
 import type { AssistantRequestItem } from '../../domain/models';
+import { WorkEvidence } from './WorkEvidence';
 import './assignment-plan.css';
 
 export const requestInFlight = (item: AssistantRequestItem) => Boolean(item.status === 'confirmed' && item.planning && (['queued', 'planning', 'unknown'].includes(item.planning.state)
@@ -46,21 +47,18 @@ export function ExecutionResult({ item, ja }: { item: AssistantRequestItem; ja: 
   if (work.stepProgress) {
     const { counts, total, steps } = work.stepProgress;
     const stepLabels = { ...labels, queued: ja ? '着手待ち' : 'Queued' };
-    return <details className="execution-step-progress"><summary>{ja ? `${total} 工程のうち ${counts.completed} 件を確認済み` : `${counts.completed} of ${total} steps reviewed`}</summary>
+    return <><details className="execution-step-progress"><summary>{ja ? `${total} 工程のうち ${counts.completed} 件を確認済み` : `${counts.completed} of ${total} steps reviewed`}</summary>
       <ol className="assignment-steps">{steps.map(step => <li key={step.stepId}>
         <strong>{step.taskTitle}</strong><span>{step.specialistLabel} · {stepLabels[step.status]}</span>
         {step.result && <p>{step.result}</p>}
       </li>)}</ol>
-    </details>;
+    </details><WorkEvidence work={work} ja={ja} /></>;
   }
   const summary = work.review?.summary ?? work.failure?.error ?? work.cancelled?.reason;
   return <section className="execution-result" aria-label={ja ? '作業結果' : 'Work result'}>
     <p className="assignment-plan-state" role="status">{labels[work.state]}{work.registered && <> · {work.registered.title}</>}</p>
     {summary && <p>{summary}</p>}
-    {work.result && <details><summary>{ja ? '成果物と確認内容' : 'Artifacts and checks'}</summary>
-      {!work.review && <p>{work.result.summary}</p>}
-      <ul>{work.result.artifacts.map(file => <li key={file.path}><code>{file.path}</code></li>)}</ul>
-      {work.result.checks.length > 0 && <ul>{work.result.checks.map((check, i) => <li key={i}>{check}</li>)}</ul>}
-    </details>}
+    {!work.review && work.result?.summary && <p>{work.result.summary}</p>}
+    <WorkEvidence work={work} ja={ja} />
   </section>;
 }

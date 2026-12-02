@@ -1,0 +1,153 @@
+import { aggregateStepEvidence } from '../../../../packages/local-core/src/contracts/step-evidence';
+import {
+  P3_ASSISTANT_ID, P3_COORDINATOR_ID,
+  type AgentSummary, type AssistantRequestItem, type ConversationMessage,
+  type DispatchSendResult, type WorkspaceSnapshot,
+} from '../domain/models';
+import type { SendMessageInput } from '../ports/desktop-client';
+
+const implementationId = 'p3-specialist-000000000001-1';
+const reviewId = 'p3-specialist-000000000002-1';
+export const PREVIEW_WORK_MS = 20_000;
+export const PREVIEW_REVIEW_MS = 4_000;
+const resultAfter = PREVIEW_WORK_MS + PREVIEW_REVIEW_MS;
+const requestTitle = '顧客CSVの保存前チェック';
+const scope = 'サンプルCSVで追加・更新・エラーの件数を確認し、重複メールはエラーとして表示する。';
+const createdAt = '2026-08-10T08:42:00.000Z';
+const sampleArtifact = {
+  path: 'reports/customer-import-preview.md',
+  // Digest and length of the example report, not a live filesystem observation.
+  sha256: 'cf5506cd93f5c2bd7536db0455a55e0927a96b8403eafb65f6e2617d0986bdaf',
+  bytes: 157,
+};
+const checks = ['サンプル4行を確認：追加2件、更新1件、エラー1件。', '重複メールの行はエラーとして表示。顧客データへの保存は未実施。'];
+const reviewedSummary = '保存前に4行の内訳を確認できました。重複メールの1行はエラーです。';
+const previewMarker = 'BROWSER PREVIEW';
+const seedMessageId = 'preview-csv-scope';
+
+function message(id: string, targetAgentId: string, role: 'user' | 'agent', text: string, at = createdAt): ConversationMessage {
+  return { id, targetAgentId, role, text, createdAt: at, authorLabel: role === 'user' ? 'You' : 'Preview', evidenceLabel: previewMarker };
+}
+
+function agent(id: string, displayName: string, role: string, roleSummary: string): AgentSummary {
+  return {
+    id, displayName, role, roleSummary, status: 'standby',
+    currentTaskId: null, currentTaskTitle: null, parentAgentId: id.startsWith('p3-specialist-') ? P3_COORDINATOR_ID : null,
+    lineId: null, teamId: null, progressPercent: null, lastEvidenceAt: null, recentEvidence: [], history: [],
+  };
+}
+
+export class P3Journey {
+  #startedAt: number | null = null;
+  #sourceMessageId: string | null = null;
+  #authorizationQuote: string | null = null;
+  #sendCount = 0;
+  readonly messages = new Map<string, ConversationMessage[]>([
+    [P3_ASSISTANT_ID, [
+      message(seedMessageId, P3_ASSISTANT_ID, 'user', '顧客CSVを保存する前に、重複メールの扱いを確認したい。'),
+      message('preview-csv-reply', P3_ASSISTANT_ID, 'agent',
+        '重複メールをエラーの内訳に出しましょう。このブラウザプレビューでは、相談・委任・結果をサンプルで試せます。「この内容で依頼します」と送ると、保存前チェックのサンプルが始まります。', '2026-08-10T08:42:01.000Z'),
+    ]],
+    [P3_COORDINATOR_ID, [message('preview-coordinator', P3_COORDINATOR_ID, 'agent', '依頼が確定したら、CSV担当にサンプルの確認を渡します。')]],
+    [reviewId, [message('preview-reviewer', reviewId, 'agent', '取り込み画面の案内や、エラー表示について直接相談できます。')]],
+  ]);
+
+  get #elapsed() { return this.#startedAt === null ? -1 : Date.now() - this.#startedAt; }
+
+  snapshot(base: WorkspaceSnapshot): WorkspaceSnapshot {
+    const working = this.#elapsed >= 0 && this.#elapsed < PREVIEW_WORK_MS;
+    const reviewing = this.#elapsed >= PREVIEW_WORK_MS && this.#elapsed < resultAfter;
+    const agents = [
+      agent(P3_ASSISTANT_ID, 'アシスタント', 'assistant', '相談と依頼の整理'),
+      agent(P3_COORDINATOR_ID, '統括者', 'coordinator', '担当の調整と結果確認'),
+      agent(implementationId, 'CSV担当', 'specialist', '顧客CSVの取り込みと重複検査'),
+      agent(reviewId, '画面レビュー担当', 'specialist', '取り込み画面の案内とエラー表示'),
+      ...base.agents.filter(item => ['orquesta-admin', 'user-support'].includes(item.id)),
+    ];
+    const active = working ? agents[2] : reviewing ? agents[1] : null;
+    if (active) Object.assign(active, { status: 'working', currentTaskTitle: requestTitle });
+    return {
+      ...base,
+      project: { ...base.project, agentCount: agents.length, provenWorkingAgentCount: working || reviewing ? 1 : 0 },
+      participants: base.participants.map(item => ({ ...item, orchestratorAgentId: P3_COORDINATOR_ID })),
+      agents,
+      tasks: [], attention: [], phases: [], recentEvents: [], inspectionRuns: [],
+      projectMap: {
+        files: this.#elapsed >= resultAfter ? [{ path: sampleArtifact.path, kind: 'file' }] : [],
+        activities: [],
+      },
+    };
+  }
+
+  send(input: SendMessageInput): { result: DispatchSendResult; started: boolean } {
+    const { text, targetAgentId } = input;
+    const dispatchId = `preview-send-${++this.#sendCount}`;
+    const threadId = `preview-thread-${targetAgentId}`;
+    const turnId = `preview-turn-${this.#sendCount}`;
+    const at = Date.now();
+    const submit = targetAgentId === P3_ASSISTANT_ID && /^この内容で依頼します[。！!]?$/u.test(text.trim());
+    const starts = submit && this.#startedAt === null;
+    if (starts) {
+      this.#startedAt = at;
+      this.#sourceMessageId = dispatchId;
+      this.#authorizationQuote = text;
+    }
+    const reply = targetAgentId === P3_ASSISTANT_ID
+      ? starts ? '保存前チェックをCSV担当に任せました。このまま相談を続けられます。'
+        : submit ? 'この依頼はすでに受付済みです。'
+        : '保存前には追加・更新・エラーの件数を表示し、重複メールの行をエラーとして示す例を確認できます。'
+      : targetAgentId === reviewId ? '画面ではエラー件数の隣から行番号と理由を確認できると、保存前に修正しやすくなります。'
+        : 'CSVの内容を確認するサンプルです。重複メールはエラーとして扱います。';
+    const messages = this.messages.get(targetAgentId) ?? [];
+    this.messages.set(targetAgentId, [...messages,
+      { ...message(dispatchId, targetAgentId, 'user', text, new Date(at).toISOString()), threadId, turnId },
+      { ...message(`${dispatchId}-reply`, targetAgentId, 'agent', reply, new Date(at + 1).toISOString()), threadId, turnId },
+    ]);
+    return { result: { receipt: { dispatchId, threadId, turnId }, dispatchRecovery: null }, started: starts };
+  }
+
+  requests(): AssistantRequestItem[] {
+    if (this.#startedAt === null || this.#sourceMessageId === null) return [];
+    const elapsed = this.#elapsed;
+    const state = elapsed < PREVIEW_WORK_MS ? 'working' : elapsed < resultAfter ? 'reviewing' : 'completed';
+    const start = new Date(this.#startedAt).toISOString();
+    const end = new Date(this.#startedAt + resultAfter).toISOString();
+    const execution: NonNullable<AssistantRequestItem['execution']> = {
+      id: 'preview-csv-execution', state,
+      stepProgress: aggregateStepEvidence([{
+        stepId: 'csv-check', specialistId: 'csv', specialistLabel: 'CSV担当', taskTitle: requestTitle,
+        agentId: implementationId, status: state,
+        ...(state === 'completed' ? {
+          result: reviewedSummary,
+          evidence: { artifacts: [sampleArtifact], checks },
+        } : {}),
+      }]),
+    };
+    return [{
+      id: 'preview-csv-request', revision: 1, status: 'confirmed', title: requestTitle, scope,
+      decisions: '重複メールはエラー。サンプルの読み取りのみ。', openQuestions: '', targetFlow: '顧客データ',
+      sourceMessageId: this.#sourceMessageId, authorizationQuote: this.#authorizationQuote, updatedAt: start,
+      executionMode: 'execute', executionState: state, execution,
+      planning: {
+        intentId: 'preview-csv-plan', requestRevision: 1, state: 'ready', coordinatorAgentId: P3_COORDINATOR_ID,
+        threadId: null, turnId: null, error: null,
+        proposal: {
+          summary: scope, acceptanceCriteria: checks, openQuestions: [],
+          specialists: [{ id: 'csv', title: 'CSV担当', specialty: 'CSV validation', existingAgentId: implementationId,
+            model: null, effort: null, contextRefs: [], requiredSkills: [], requiredTools: [] }],
+          steps: [{ id: 'csv-check', title: requestTitle, description: scope, specialistId: 'csv', dependsOn: [] }],
+        },
+      },
+      conversation: [
+        { id: 'preview-csv-intake', kind: 'handoff', createdAt: start, title: requestTitle, text: scope, threadId: null, turnId: null,
+          targetAgentId: P3_COORDINATOR_ID, senderAgentId: P3_ASSISTANT_ID, senderLabel: 'Assistant' },
+        { id: 'preview-csv-handoff', kind: 'handoff', createdAt: start, title: requestTitle, text: scope, threadId: null, turnId: null,
+          targetAgentId: implementationId, senderAgentId: P3_COORDINATOR_ID, senderLabel: 'Coordinator' },
+        ...(state === 'completed' ? [{
+          id: 'preview-csv-result', kind: 'result' as const, createdAt: end, title: requestTitle, text: reviewedSummary,
+          threadId: null, turnId: null, targetAgentId: P3_ASSISTANT_ID, senderAgentId: P3_COORDINATOR_ID, senderLabel: 'Coordinator', work: execution,
+        }] : []),
+      ],
+    }];
+  }
+}
