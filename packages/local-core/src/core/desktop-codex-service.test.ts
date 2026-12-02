@@ -278,6 +278,24 @@ test('assistant policy preserves the Native intent fingerprint and updates instr
 
 describe('DesktopCodexService', () => {
 
+  test('uses the live completion receipt when rollout history still shows an interrupted tail', async () => {
+    const { adapter, emit } = createAdapterDouble();
+    const service = new DesktopCodexService({ adapter, messageLedger: null });
+    const sent = await service.sendMessage({
+      projectId: 'fixture', rootPath: 'C:\\repo', correlationId: 'live-turn', threadId: null, targetAgentId: 'orchestrator',
+      text: 'Read the sample.', attachments: [], recommendedModel: null, requestedModel: null,
+    });
+    const thread = { id: sent.threadId, status: { type: 'active' }, turns: [
+      { id: 'previous', status: 'interrupted' }, { id: sent.turnId, status: 'interrupted' },
+    ] };
+    vi.mocked(adapter.readThread).mockResolvedValue({ ok: true, thread });
+    await expect(service.readTurnStatus(sent.threadId, 'previous')).resolves.toBe('interrupted');
+    await expect(service.readTurnStatus(sent.threadId, sent.turnId)).resolves.toBe('inProgress');
+    emit({ type: 'turn_completed', correlation_id: 'live-turn', thread_id: sent.threadId, turn_id: sent.turnId, status: 'completed' });
+    await vi.waitFor(async () => expect(await service.readTurnStatus(sent.threadId, sent.turnId)).toBe('completed'));
+    await service.shutdown();
+  });
+
   test('checks persisted specialist thread status even before it has a recorded turn', async () => {
     const { adapter } = createAdapterDouble();
     const service = new DesktopCodexService({ adapter });

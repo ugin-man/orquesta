@@ -920,6 +920,7 @@ export class DesktopCodexService {
   private readonly approvalResponses = new Map<string, ApprovalResponseAttempt>();
   private readonly seenAgentMessages = new Set<string>();
   private readonly turnStartedAtByTurn = new Map<string, number>();
+  private readonly lastSettledTurn = new Map<string, { id: string; status: string }>();
   private readonly messageLedger: MessageLedgerWriter | null;
   private readonly deliveryByCorrelation = new Map<string, PendingDelivery>();
   private readonly dispatchByMessage = new Map<string, DispatchAttempt>();
@@ -1044,6 +1045,8 @@ export class DesktopCodexService {
   }
 
   async readTurnStatus(threadId: string, turnId: string): Promise<string | null> {
+    const observed = this.lastSettledTurn.get(threadId);
+    if (observed?.id === turnId) return observed.status;
     const adapter = await this.adapter();
     const result = requireSuccessfulResult(await adapter.readThread({
       correlationId: randomUUID(),
@@ -1053,7 +1056,14 @@ export class DesktopCodexService {
     const thread = record(result.thread);
     const turns = Array.isArray(thread?.turns) ? thread.turns.flatMap((turn) => record(turn) ?? []) : [];
     const turn = turns.find((candidate) => nonEmptyString(candidate.id) === turnId);
-    return nonEmptyString(turn?.status) ?? nonEmptyString(record(turn?.status)?.type);
+    const settled = this.lastSettledTurn.get(threadId);
+    if (settled?.id === turnId) return settled.status;
+    const status = nonEmptyString(turn?.status) ?? nonEmptyString(record(turn?.status)?.type);
+    // A rollout read can briefly report its last turn as interrupted while
+    // the live provider still has that turn open and is writing its receipt.
+    const runtimeStatus = nonEmptyString(thread?.status) ?? nonEmptyString(record(thread?.status)?.type);
+    if (status === 'interrupted' && runtimeStatus === 'active' && turns.at(-1) === turn) return 'inProgress';
+    return status;
   }
 
   private emit(notification: DesktopRuntimeNotification): void {
@@ -2452,6 +2462,9 @@ export class DesktopCodexService {
     // matching correlation id is not sufficient because it is caller input and
     // must never be allowed to rebind a pending delivery onto another thread.
     if (!projectId) return;
+    if (type === 'turn_completed' && turnId) {
+      this.lastSettledTurn.set(threadId, { id: turnId, status: nonEmptyString(event.status) ?? 'completed' });
+    }
     const pendingDelivery = correlationId ? this.deliveryByCorrelation.get(correlationId) : null;
     const delivery = pendingDelivery?.threadId === threadId ? pendingDelivery : null;
     if (type === 'approval_expired' || type === 'turn_completed'
