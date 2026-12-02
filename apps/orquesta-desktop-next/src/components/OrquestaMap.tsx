@@ -9,6 +9,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import type { AgentSummary, ProjectParticipantSummary, TaskSummary, WorkspaceSnapshot } from '../domain/models';
+import { isP3Specialist, P3_ASSISTANT_ID, P3_COORDINATOR_ID } from '../domain/models';
 import { selectCurrentUserOrchestratorId } from '../application/selectors';
 import { agentStatusCopy } from '../presentation/user-copy';
 
@@ -78,7 +79,7 @@ export interface MapDiagnostics {
   unassignedLineAgentIds: string[];
 }
 
-export type MapEdgeKind = 'organization' | 'assignment' | 'human-authority' | 'user-support' | 'luca-access';
+export type MapEdgeKind = 'organization' | 'assignment' | 'human-authority' | 'conversation' | 'user-support' | 'luca-access';
 
 export interface MapAgentEdge {
   id: string;
@@ -215,11 +216,33 @@ function agentOrder(left: AgentSummary, right: AgentSummary): number {
 type UserServiceKind = 'luca' | 'user-support' | null;
 
 function userServiceKind(agent: AgentSummary): UserServiceKind {
+  if (isP3Specialist(agent.id)) return null;
   const id = agent.id.toLocaleLowerCase();
   const name = agent.displayName.toLocaleLowerCase();
   if (id === 'orquesta-admin' || id === 'luca' || name === 'luca') return 'luca';
   if (id === 'user-support' || id === 'user_support' || name === 'user support') return 'user-support';
   return null;
+}
+
+// Foundation IDs remain in the registry for old conversations. The organization
+// view follows the roles the user can work with in the current project.
+function conversationOrganization(snapshot: WorkspaceSnapshot): WorkspaceSnapshot {
+  const ids = new Set(snapshot.agents.map(agent => agent.id));
+  if (!ids.has(P3_ASSISTANT_ID)) return snapshot;
+  const hasCoordinator = ids.has(P3_COORDINATOR_ID);
+  const agents = snapshot.agents
+    .filter(agent => !(agent.id === 'user-support' && ids.has('orquesta-admin')))
+    .filter(agent => !(agent.id === 'orchestrator' && hasCoordinator))
+    .map(agent => {
+      if (agent.id === P3_COORDINATOR_ID) return { ...agent, parentAgentId: P3_ASSISTANT_ID };
+      if (hasCoordinator && (agent.parentAgentId === 'orchestrator' || (!agent.parentAgentId && isP3Specialist(agent.id)))) {
+        return { ...agent, parentAgentId: P3_COORDINATOR_ID };
+      }
+      return agent;
+    });
+  return { ...snapshot, agents, participants: snapshot.participants.map(person =>
+    person.orchestratorAgentId === 'orchestrator' || person.orchestratorAgentId === P3_COORDINATOR_ID
+      ? { ...person, orchestratorAgentId: P3_ASSISTANT_ID } : person) };
 }
 
 function boundsForNodes(nodes: Array<Pick<MapAgentNode, 'x' | 'y'>>): MapBounds {
@@ -261,7 +284,8 @@ function diagnoseOrganization(agents: AgentSummary[], coordinator: AgentSummary 
     orphanParentAgentIds,
     cycleAgentIds: [...cycleAgentIds].sort(),
     unassignedLineAgentIds: agents
-      .filter((agent) => agent.id !== coordinator?.id && !agent.lineId)
+      .filter((agent) => agent.id !== coordinator?.id && agent.id !== P3_ASSISTANT_ID && agent.id !== P3_COORDINATOR_ID
+        && !isP3Specialist(agent.id) && !agent.lineId)
       .map((agent) => agent.id)
       .sort(),
   };
@@ -538,7 +562,8 @@ function buildTreePositions(orderedRoots: AgentSummary[], hierarchy: SafeHierarc
   return positions;
 }
 
-export function buildOrquestaMapLayout(snapshot: WorkspaceSnapshot, mode: MapLayoutMode = 'tree'): OrquestaMapLayout {
+export function buildOrquestaMapLayout(source: WorkspaceSnapshot, mode: MapLayoutMode = 'tree'): OrquestaMapLayout {
+  const snapshot = conversationOrganization(source);
   const offline = snapshot.project.status === 'offline' || snapshot.project.status === 'unknown';
   const agents = snapshot.agents.map((agent) => operationalAgent(agent, offline));
   const serviceAgents = agents.filter((agent) => userServiceKind(agent));
@@ -634,7 +659,7 @@ export function buildOrquestaMapLayout(snapshot: WorkspaceSnapshot, mode: MapLay
     const target = person.participant.orchestratorAgentId && agentIds.has(person.participant.orchestratorAgentId)
       ? person.participant.orchestratorAgentId
       : null;
-    if (target) addEdge(person.id, target, 'human-authority');
+    if (target) addEdge(person.id, target, target === P3_ASSISTANT_ID ? 'conversation' : 'human-authority');
   }
   for (const service of serviceAgents) {
     const kind = userServiceKind(service);

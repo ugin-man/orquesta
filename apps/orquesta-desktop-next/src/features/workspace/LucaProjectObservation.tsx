@@ -13,18 +13,21 @@ const REVIEWED_TRIAL_LIMIT = 128;
 function latestTrialReview(activities: readonly ProjectActivityEntry[]): TrialReview | null {
   const records = activities.filter(entry => entry.source && (entry.planStatus === null || entry.planStatus === 'agreed'));
   const decisions = new Map(records.filter(entry => entry.kind === 'decision').map(entry => [entry.id, entry]));
-  const superseded = new Set<string>();
+  const resolvedTrials = new Set<string>();
   const replacedByDecision = new Set<string>();
   for (const entry of records) {
     if (entry.kind !== 'decision' && entry.kind !== 'trial') continue;
+    if (entry.kind === 'decision') {
+      for (const id of entry.adopts ?? []) resolvedTrials.add(id);
+    }
     for (const id of entry.supersedes) {
-      superseded.add(id);
+      resolvedTrials.add(id);
       if (entry.kind === 'decision') replacedByDecision.add(id);
     }
   }
   records.sort((left, right) => compareExactText(right.createdAt ?? '', left.createdAt ?? '') || compareExactText(right.id, left.id));
   for (const trial of records) {
-    if (trial.kind !== 'trial' || superseded.has(trial.id) || !(trial.evidenceRefs.length || trial.links.length)) continue;
+    if (trial.kind !== 'trial' || resolvedTrials.has(trial.id) || !(trial.evidenceRefs.length || trial.links.length)) continue;
     for (const id of trial.supersedes) {
       const decision = decisions.get(id);
       if (decision && !replacedByDecision.has(id)) return { trial, decision };

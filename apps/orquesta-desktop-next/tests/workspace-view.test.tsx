@@ -1456,6 +1456,8 @@ describe('Desktop Next work-first shell', () => {
     expect(consultButton()).toBeNull();
     publish([decision, trial, resolved]);
     expect(consultButton()).toBeNull();
+    publish([decision, trial, { ...resolved, supersedes: [], adopts: [trial.id] }]);
+    expect(consultButton()).toBeNull();
     publish([decision, trial]);
     const observation = await screen.findByRole('complementary', { name: 'Project observation from Luca' });
     expect(observation).toHaveTextContent(trial.title);

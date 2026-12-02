@@ -105,6 +105,30 @@ describe('Orquesta organization map', () => {
     });
   });
 
+  test('connects P3 conversations through the assistant to the assigned expert with one Luca entry', () => {
+    const expertId = 'p3-specialist-000000000001-1';
+    const base = previewSnapshot.agents.find(agent => agent.id === 'orchestrator')!;
+    const snapshot = {
+      ...previewSnapshot,
+      agents: [
+        ...previewSnapshot.agents.filter(agent => ['orchestrator', 'orquesta-admin', 'user-support'].includes(agent.id)),
+        { ...base, id: 'p3-assistant', parentAgentId: null }, { ...base, id: 'p3-coordinator', parentAgentId: null },
+        { ...base, id: expertId, displayName: 'Luca', parentAgentId: 'orchestrator' },
+      ],
+      tasks: [],
+    };
+    for (const mode of ['tree', 'radial'] as const) {
+      const layout = buildOrquestaMapLayout(snapshot, mode);
+      expect(layout.nodes.map(node => node.agent.id).sort()).toEqual(['orquesta-admin', 'p3-assistant', 'p3-coordinator', expertId]);
+      expect(layout.edges).toEqual(expect.arrayContaining([
+        expect.objectContaining({ source: 'human:user', target: 'p3-assistant', kind: 'conversation' }),
+        expect.objectContaining({ source: 'p3-assistant', target: 'p3-coordinator', kind: 'organization' }),
+        expect.objectContaining({ source: 'p3-coordinator', target: expertId, kind: 'organization' }),
+      ]));
+    }
+    expect(snapshot.participants[0].orchestratorAgentId).toBe('orchestrator');
+  });
+
   test('spreads multiple human participants while preserving their orchestrator links', () => {
     const layout = buildOrquestaMapLayout({
       ...previewSnapshot,
