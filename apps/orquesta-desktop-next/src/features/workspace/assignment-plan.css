@@ -12,11 +12,16 @@
 .execution-result summary, .assignment-plan summary { cursor: pointer; color: var(--text-muted, #737381); }
 
 .active-work-stack { flex: 0 0 auto; align-self: flex-end; width: min(380px, calc(100% - 32px)); margin: 0 20px 4px 12px; font-size: 12px; color: #656478; }
-.active-work-stack button { display: flex; gap: 8px; align-items: center; width: 100%; min-height: 28px; border: 0; border-radius: 6px; padding: 5px 8px; background: transparent; color: inherit; cursor: pointer; text-align: left; }
+.active-work-stack :is(button, .work-row-no-target) { display: flex; gap: 8px; align-items: center; width: 100%; min-height: 28px; border: 0; border-radius: 6px; padding: 5px 8px; background: transparent; color: inherit; cursor: pointer; text-align: left; }
 .active-work-stack button:hover, .active-work-stack button:focus-visible { background: #ecebf3; }
-.active-work-stack button > i { width: 5px; height: 5px; flex: 0 0 auto; border-radius: 50%; background: #7970c9; }
-.active-work-stack button > span { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.active-work-stack button > small { flex: 0 0 auto; font-size: 10px; }
+.active-work-stack [data-activity] > i { width: 5px; height: 5px; flex: 0 0 auto; border-radius: 50%; background: currentColor; opacity: .35; }
+.active-work-stack [data-activity="running"] > i { background: #7970c9; opacity: 1; }
+.active-work-stack [data-activity] > span { min-width: 0; flex: 1; }
+.active-work-stack [data-activity] :is(strong, em) { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.active-work-stack [data-activity] strong { font-weight: 600; }
+.active-work-stack [data-activity] em { font-size: 10px; font-style: normal; }
+.active-work-stack .work-row-no-target { cursor: default; }
+.active-work-stack [data-activity] > small { flex: 0 0 auto; font-size: 10px; }
 .active-work-stack summary { padding: 4px 8px; text-align: right; cursor: pointer; }
 .active-work-stack details > div { max-height: 180px; overflow-y: auto; overscroll-behavior: contain; }
 .work-status-error { flex: 0 0 auto; margin: 4px 24px; color: #737381; font-size: 12px; }

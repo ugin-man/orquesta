@@ -144,6 +144,7 @@ function createAppServerAdapter({
     }
   });
   let currentProviderStreamId = null;
+  let observedProviderStreamId = null;
   let orphanFrameCount = 0;
   let pendingThreadCreates = 0;
   let transport = null;
@@ -356,6 +357,9 @@ function createAppServerAdapter({
   }
 
   function emitEvent(event) {
+    if (event.type === "provider_connection" && event.provider_connection_id === currentProviderStreamId) {
+      observedProviderStreamId = event.state === "connected" ? event.provider_connection_id : null;
+    }
     const frozen = deepFreeze({ adapter: "app_server", ...event });
     for (const listener of eventListeners) {
       try {
@@ -531,6 +535,7 @@ function createAppServerAdapter({
       if (captureFinal) observeFinalResponse(finalResponse, message);
 
       if (message.method === "turn/started") {
+        active.started = true;
         emitEvent({
           type: "turn_started",
           correlation_id: correlationId,
@@ -547,6 +552,7 @@ function createAppServerAdapter({
           source_event: message.method
         });
       } else if (message.method === "item/started" || message.method === "item/completed") {
+        active.started = true;
         emitEvent({
           type: "progress_observed",
           event_method: message.method,
@@ -1075,7 +1081,7 @@ function createAppServerAdapter({
         beginPendingTurnStart(threadId);
         let pendingStart = true;
         let acceptedReceipt = null;
-        const active = { correlationId, finalResponse, terminalObserved: false };
+        const active = { correlationId, finalResponse, started: false, terminalObserved: false };
         try {
           const result = await connection.request("turn/start", requestParams);
           if (transport !== connection) throw new Error("Provider connection changed during turn/start");
@@ -1439,6 +1445,12 @@ function createAppServerAdapter({
     methods
   });
   return Object.freeze({
+    observedTurnActivity(threadId, turnId) {
+      if (!observedProviderStreamId || observedProviderStreamId !== currentProviderStreamId) return null;
+      const active = activeTurns.get(turnKey(threadId, turnId));
+      if (!active || active.terminalObserved) return null;
+      return active.started ? "running" : "accepted";
+    },
     ...adapter,
     listComposerPlugins({ correlationId, cwd, matchesPlugin, threadId = null, includeUnconfirmed = false }) {
       assertCorrelationId(correlationId);

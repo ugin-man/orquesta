@@ -14,7 +14,7 @@ import { VoiceCaptureController, type VoiceCaptureHandle } from '../src/features
 import { Composer } from '../src/features/conversation/Composer';
 import { WorkspaceView } from '../src/features/workspace/WorkspaceView';
 import { createPreviewDesktopClient, PreviewDesktopClient, previewSnapshot } from '../src/testing/preview-client';
-import { PREVIEW_REVIEW_MS, PREVIEW_WORK_MS } from '../src/testing/p3-journey';
+import { PREVIEW_DISCONNECT_MS, PREVIEW_REVIEW_MS, PREVIEW_WORK_MS, PREVIEW_WORK_START_MS } from '../src/testing/p3-journey';
 import type { NotificationGateway } from '../src/application/notification-coordinator';
 import { createInitialApplicationState, type ApplicationState } from '../src/application/state';
 import type { ApplicationStore } from '../src/application/store';
@@ -74,7 +74,8 @@ test('shows an assignment result in the assistant chat and opens the attributed 
 
 test('P3 preview keeps the handoff and reviewed evidence attached to the right conversations', async () => {
   const user = userEvent.setup();
-  const client = createPreviewDesktopClient('?preview=1');
+  const client = createPreviewDesktopClient('?preview=1&disconnect=1');
+  const started = Date.now();
   const authority = runtimeAuthorityFrom((await client.bootstrap()).status)!;
   await client.sendMessage(authority, {
     targetAgentId: 'p3-assistant', text: 'この内容で依頼します', attachmentRefs: [],
@@ -84,18 +85,32 @@ test('P3 preview keeps the handoff and reviewed evidence attached to the right c
   const clock = vi.spyOn(Date, 'now');
   try {
     const progress = await screen.findByRole('complementary', { name: 'Active work' });
+    expect(within(progress).getByText('Received · waiting to start')).toBeVisible();
+    expect(within(progress).queryByText('Working')).toBeNull();
+    const providerChange = () => client.emitScenarioEvent({
+      type: 'runtime', event: { type: 'runtime.notification', notification: { kind: 'provider_connection' } },
+    });
+    clock.mockReturnValue(started + PREVIEW_WORK_START_MS + 250);
+    act(providerChange);
+    await waitFor(() => expect(within(progress).getAllByText('Working')).toHaveLength(2));
     await user.click(within(progress).getByRole('button', { name: /顧客CSVの保存前チェック/ }));
     expect(await screen.findByRole('article', { name: 'Coordinator message' })).toHaveTextContent('顧客CSVの保存前チェック');
 
-    await user.click(screen.getByRole('button', { name: /画面レビュー担当/ }));
+    await user.click(within(progress).getByRole('button', { name: /重複エラーの案内を確認/ }));
     expect(await screen.findByText(/取り込み画面の案内や、エラー表示について直接相談できます/)).toBeVisible();
 
-    clock.mockReturnValue(Date.now() + PREVIEW_WORK_MS + PREVIEW_REVIEW_MS);
+    clock.mockReturnValue(started + PREVIEW_DISCONNECT_MS + 250);
+    act(providerChange);
+    await waitFor(() => expect(within(progress).getAllByText('Checking execution status')).toHaveLength(2));
+    expect(within(progress).queryByText('Working')).toBeNull();
+
+    clock.mockReturnValue(started + PREVIEW_WORK_MS + PREVIEW_REVIEW_MS + 250);
     await user.click(screen.getByRole('button', { name: /Assistant Discuss and shape requests/ }));
     await user.click(screen.getByRole('button', { name: 'MAP' }));
     await user.click(screen.getByRole('button', { name: 'WORK' }));
 
     const result = await screen.findByRole('article', { name: 'Coordinator message' });
+    expect(screen.queryByRole('complementary', { name: 'Active work' })).toBeNull();
     await user.click(within(result).getByText('Artifacts and checks'));
     await user.click(within(result).getByRole('button', { name: 'Open reports/customer-import-preview.md' }));
     expect(await within(result).findByText(/顧客データへの保存は未実施/, { selector: 'pre' })).toBeVisible();

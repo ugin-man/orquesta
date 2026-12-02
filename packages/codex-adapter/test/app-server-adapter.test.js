@@ -941,6 +941,8 @@ test("separates dispatch acceptance from a matching streamed turn start", async 
 
   assert.equal(result.evidence.dispatch_accepted, true);
   assert.equal(result.evidence.turn_started, false);
+  assert.equal(adapter.observedTurnActivity("thread-1", "turn-1"), "accepted");
+  assert.equal(adapter.observedTurnActivity("other-thread", "turn-1"), null);
   assert.equal(events.filter((event) => event.type === "dispatch_accepted").length, 1);
   assert.equal(events.filter((event) => event.type === "turn_started").length, 0);
 
@@ -959,6 +961,11 @@ test("separates dispatch acceptance from a matching streamed turn start", async 
   assert.equal(started[0].correlation_id, "corr-turn");
   assert.equal(started[0].thread_id, "thread-1");
   assert.equal(started[0].turn_id, "turn-1");
+  assert.equal(adapter.observedTurnActivity("thread-1", "turn-1"), "running");
+  const shutdown = adapter.shutdown({ correlationId: "corr-shutdown" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(adapter.observedTurnActivity("thread-1", "turn-1"), null);
+  await shutdown;
 });
 
 test("normalizes item and completion events only onto their matching correlation", async () => {
