@@ -1,3 +1,4 @@
+import { parseLucaProjectInsight } from '../../../../packages/local-core/src/contracts/luca-project-insight';
 import type {
   AttentionItem,
   ComposerAttachment,
@@ -648,6 +649,7 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
     })) : [],
     inspectionRuns: inspections,
     projectMap,
+    projectInsight: parseLucaProjectInsight(value.projectInsight),
     availableComposerCapabilities: Array.isArray(value.availableComposerCapabilities)
       ? value.availableComposerCapabilities.filter(isRecord).flatMap(entry => (
           entry.enabled === true && typeof entry.id === 'string' && /^[a-f0-9]{32}$/u.test(entry.id)

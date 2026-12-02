@@ -198,6 +198,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
     },
     enrichSkills: (rootPath, skills, signal) => enrichSkillCatalog(rootPath, skills, signal,
       (request, abort) => runtime.generateSkillCues(request, abort)),
+    inferProjectInsight: (request, signal) => runtime.inferProjectInsight(request, signal),
     readAvailableSkills: rootPath => runtime.getComposerCapabilities(rootPath),
   });
   const inspections = new InspectionRunController({ runtime });
@@ -246,6 +247,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
       repository.scheduleProjectFiles();
     }
     if (notification.kind === 'provider_connection') {
+      repository.setInsightProviderConnected(notification.state === 'connected');
       void repository.refreshAvailableSkills(notification.state === 'connected');
       if (notification.state === 'connected' && writerLeases.hasSelectedWriter()) kickPlanning();
       return;

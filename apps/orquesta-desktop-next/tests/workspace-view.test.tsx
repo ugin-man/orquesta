@@ -1413,6 +1413,59 @@ describe('Desktop Next work-first shell', () => {
     expect(screen.getByLabelText('Project start tip')).toBeInTheDocument();
   });
 
+  test('opens the original records for an inferred insight and keeps both drafts', async () => {
+    const user = userEvent.setup();
+    const client = new PreviewDesktopClient();
+    const send = vi.spyOn(client, 'sendMessage');
+    const cached: ProjectActivityEntry = {
+      id: 'decision:cache', kind: 'decision', title: 'Use prices cached for up to 24 hours at checkout.',
+      source: 'catalog-message', actor: 'catalog-owner', evidenceRefs: [], links: [], planStatus: null, supersedes: [],
+    };
+    const live: ProjectActivityEntry = {
+      ...cached, id: 'decision:checkout', title: 'Always show the latest price at checkout.',
+      source: 'checkout-message', actor: 'checkout-owner',
+    };
+    const copy = {
+      title: 'Price freshness needs a decision',
+      whyNow: 'Checkout and catalog recorded different freshness requirements.',
+      question: 'Which price freshness rule should checkout follow?',
+    };
+    const snapshot: WorkspaceSnapshot = {
+      ...previewSnapshot, projectMap: { files: [], activities: [cached, live] },
+      projectInsight: { id: 'd'.repeat(64), ja: copy, en: copy, evidence: [
+        { kind: 'record', recordId: cached.id }, { kind: 'record', recordId: live.id },
+      ] },
+    };
+    vi.spyOn(client, 'readSnapshot').mockResolvedValue(snapshot);
+    render(<App client={client} />);
+    await screen.findByRole('region', { name: 'Work conversation' });
+    const main = () => screen.getByRole('textbox', { name: 'Instruction to agent' });
+    fireEvent.change(main(), { target: { value: 'Draft catalog release notes.' } });
+    await user.click(screen.getByRole('button', { name: 'Luca' }));
+    fireEvent.change(within(screen.getByRole('dialog', { name: 'Luca' })).getByRole('textbox'), { target: { value: 'Check launch timing too.' } });
+    await user.click(screen.getByRole('button', { name: 'Close Luca' }));
+    act(() => client.emitScenarioEvent({ type: 'snapshot', snapshot }));
+    const notice = () => screen.getByRole('complementary', { name: 'Project observation from Luca' });
+    expect(notice()).toHaveTextContent(copy.whyNow);
+    await user.click(within(notice()).getByText('Open evidence'));
+    await user.click(within(notice()).getByRole('button', { name: live.title }));
+    expect(await screen.findByRole('complementary', { name: 'Decisions & trials' })).toContainElement(document.activeElement as HTMLElement);
+    expect(document.activeElement).toHaveTextContent(live.title);
+    await user.click(within(notice()).getByRole('button', { name: 'Discuss with Luca' }));
+    const dialog = screen.getByRole('dialog', { name: 'Luca' });
+    const draft = (within(dialog).getByRole('textbox') as HTMLTextAreaElement).value;
+    expect(draft).toContain('Check launch timing too.\n\n');
+    expect(draft).toContain(copy.question);
+    expect(draft).toContain(cached.id);
+    expect(draft).toContain(live.id);
+    expect(send).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole('button', { name: 'Close Luca' }));
+    await user.click(screen.getByRole('button', { name: 'WORK' }));
+    expect(main()).toHaveValue('Draft catalog release notes.');
+    act(() => client.emitScenarioEvent({ type: 'snapshot', snapshot }));
+    expect(screen.queryByRole('complementary', { name: 'Project observation from Luca' })).toBeNull();
+  });
+
   test('carries a recorded invoice trial into Luca while preserving both drafts', async () => {
     const user = userEvent.setup();
     const client = new PreviewDesktopClient();

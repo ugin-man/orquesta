@@ -1,4 +1,5 @@
 import type { ComposerCapability } from "../shared/composer-capability";
+import type { LucaProjectInsight } from './luca-project-insight';
 
 export type EvidenceLevel = 'proven' | 'reported' | 'inferred' | 'unknown';
 export type AgentUiStatus =
@@ -436,6 +437,7 @@ export interface OrquestaUiSnapshot {
   organization?: OrganizationUiSnapshot;
   projectStructure?: ProjectStructureUiSnapshot;
   projectMap?: ProjectMapUiSnapshot;
+  projectInsight?: LucaProjectInsight;
   inspectionTemplates: InspectionTemplateUiModel[];
   inspectionRuns: InspectionRunUiModel[];
 }

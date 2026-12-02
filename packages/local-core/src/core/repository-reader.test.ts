@@ -6,6 +6,7 @@ import executionKernel from '@orquesta/execution-kernel';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { projectSnapshotFromDocuments, readRepositorySnapshot } from './repository-reader';
 import { RepositoryRuntime } from './repository-runtime';
+import { DesktopCodexService, type CanonicalCodexAdapter } from './desktop-codex-service';
 import { recordDirectProjectDecision } from './direct-project-decisions';
 import { establishRuntimeBinding, readRuntimeBindingEvidence } from './runtime-binding-store';
 
@@ -655,6 +656,60 @@ describe('repository reader', () => {
     expect(await readFile(path.join(state, 'agents.json'))).toEqual(agentsBytes);
     expect(await readFile(path.join(state, 'placement-tasks.json'))).toEqual(tasksBytes);
   });
+
+  test('assesses two independent project decisions through the native inference path', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'orquesta-price-cache-'));
+    temporaryRoots.push(root);
+    await writeLiveAuthority(root);
+    const first = recordDirectProjectDecision(root, {
+      projectId: PROJECT_ID, agentId: 'p3-specialist-012345abcdef-1',
+      messageId: 'private-catalog-message', threadId: 'private-catalog-thread', turnId: 'catalog-turn',
+    }, { summary: 'Use prices cached for up to 24 hours at checkout.', evidence: [] });
+    const createThread = vi.fn(async () => ({ ok: true, thread_id: 'detached-insight', runtime_profile: { sandbox: 'read-only' } }));
+    const startTurn = vi.fn(async input => {
+      const evidence = JSON.parse(input.input[0].text);
+      const cached = evidence.records.find(record => record.title === first.title);
+      const live = evidence.records.find(record => record.title === 'Always show the latest price at checkout.');
+      expect(cached.changed).toBe(false);
+      expect(live.changed).toBe(true);
+      expect(cached.actor).not.toBe(live.actor);
+      expect(input.input[0].text).not.toContain('private-catalog');
+      expect(input.input[0].text).not.toContain(root);
+      const copy = { title: 'Price freshness needs a decision', whyNow: 'Checkout and catalog recorded different freshness requirements.', question: 'Which price freshness rule should checkout follow?' };
+      input.onFinalResponse({ status: 'completed', text: JSON.stringify({
+        show: true, ja: copy, en: copy, evidenceIds: [cached.evidenceId, live.evidenceId],
+      }) });
+      return { ok: true, turn_id: 'insight-turn' };
+    });
+    const native = new DesktopCodexService({ adapter: {
+      createThread, startTurn,
+      subscribeEvents: async () => ({ ok: true }),
+      runtimeInfo: async () => ({ ok: true, mcp_server_names: ['external'], models: [{ id: 'fixture-model' }] }),
+      shutdown: async () => ({ ok: true }),
+    } as unknown as CanonicalCodexAdapter });
+    const repository = new RepositoryRuntime({ inferProjectInsight: (request, signal) => native.inferProjectInsight(request, signal) });
+    try {
+      repository.setInsightProviderConnected(true);
+      await repository.select({ rootPath: root, projectId: PROJECT_ID });
+      const second = recordDirectProjectDecision(root, {
+        projectId: PROJECT_ID, agentId: 'p3-specialist-012345abcdef-2',
+        messageId: 'checkout-message', threadId: 'checkout-thread', turnId: 'checkout-turn',
+      }, { summary: 'Always show the latest price at checkout.', evidence: [] });
+      await vi.waitFor(() => expect(repository.getSnapshot().projectInsight?.evidence).toEqual([
+        { kind: 'record', recordId: first.id }, { kind: 'record', recordId: second.id },
+      ]), { timeout: 6_000 });
+      expect(createThread).toHaveBeenCalledWith(expect.objectContaining({ params: expect.objectContaining({
+        ephemeral: true, sandbox: 'read-only', approvalPolicy: 'never', dynamicTools: [], runtimeWorkspaceRoots: [],
+        config: expect.objectContaining({ mcp_servers: { external: { enabled: false } } }),
+      }) }));
+      await repository.refresh();
+      expect(repository.getSnapshot().projectInsight?.en.title).toBe('Price freshness needs a decision');
+      expect(startTurn).toHaveBeenCalledTimes(1);
+    } finally {
+      await repository.stop();
+      await native.shutdown();
+    }
+  }, 10_000);
 
   test('publishes a recorded invoice rounding trial and its predecessor through the repository watcher', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'orquesta-invoice-rounding-'));

@@ -73,8 +73,10 @@ function baselineFor(key: string, projectRoot: string): TestInventory | null {
   return null;
 }
 
-export function LucaProjectObservation({ snapshot, store, locale }: {
+export function LucaProjectObservation({ snapshot, store, locale, openRecord, openFile }: {
   snapshot: WorkspaceSnapshot; store: Pick<ApplicationStore, 'openSupportWithContext'>; locale: 'ja' | 'en';
+  openRecord?(recordId: string): void;
+  openFile?(path: string): void;
 }) {
   const key = `orquesta:test-growth:${snapshot.project.id}`;
   const reviewKey = `orquesta:luca-reviewed-trials:${snapshot.project.id}`;
@@ -100,18 +102,40 @@ export function LucaProjectObservation({ snapshot, store, locale }: {
   }, [inventory, baseline, remember]);
   if (snapshot.project.status === 'offline' || !snapshot.agents.some(agent => agent.id === LUCA_ID)) return null;
   const ja = locale === 'ja';
+  const acknowledge = (id: string) => {
+    const ids = [...reviewed, id].slice(-REVIEWED_TRIAL_LIMIT);
+    setReviewed(ids);
+    try { localStorage.setItem(reviewKey, JSON.stringify({ root: projectRoot, ids })); } catch { /* Keep the in-memory acknowledgment. */ }
+  };
   let notice: { id: string; text: string; title?: string; context: string[]; acknowledge: () => void; };
-  if (review && !reviewed.includes(review.trial.id)) {
+  const insight = snapshot.projectInsight;
+  const evidence = insight?.evidence.flatMap(ref => {
+    if (ref.kind === 'record') {
+      const record = map?.activities.find(entry => entry.id === ref.recordId);
+      return record ? [{
+        label: record.title, citation: `${JSON.stringify(record.title)} (${record.id})`,
+        open: openRecord && (() => openRecord(record.id)),
+      }] : [];
+    }
+    const change = ref.change === 'added' ? (ja ? '追加' : 'Added') : (ja ? '削除' : 'Removed');
+    const label = `${change} · ${ref.path}`;
+    return [{ label, citation: label, open: ref.change === 'added' && openFile ? () => openFile(ref.path) : undefined }];
+  }) ?? [];
+  const showInsight = insight && !reviewed.includes(insight.id) && evidence.length === insight.evidence.length;
+  if (showInsight) {
+    const copy = insight[locale];
+    notice = {
+      id: insight.id, text: copy.title, title: copy.whyNow,
+      context: [[copy.question, copy.whyNow, ...evidence.map(item => `- ${item.citation}`)].join('\n')],
+      acknowledge: () => acknowledge(insight.id),
+    };
+  } else if (review && !reviewed.includes(review.trial.id)) {
     notice = {
       id: review.trial.id,
       text: ja ? '試行結果を受けて、以前の方針を見直しますか？' : 'Review the previous decision in light of this trial?',
       title: review.trial.title,
       context: [trialReviewContext(review, ja)],
-      acknowledge: () => {
-        const ids = [...reviewed, review.trial.id].slice(-REVIEWED_TRIAL_LIMIT);
-        setReviewed(ids);
-        try { localStorage.setItem(reviewKey, JSON.stringify({ root: projectRoot, ids })); } catch { /* Keep the in-memory acknowledgment. */ }
-      },
+      acknowledge: () => acknowledge(review.trial.id),
     };
   } else if (inventory && baseline && inventory.count > baseline.count) {
     const observation = ja ? `テストファイルが ${baseline.count} 件から ${inventory.count} 件に増えました。` : `Test files increased from ${baseline.count} to ${inventory.count}.`;
@@ -141,9 +165,15 @@ export function LucaProjectObservation({ snapshot, store, locale }: {
     setFullDraftFor(notice.id);
   }
   return <aside className="luca-project-observation" aria-label={ja ? 'Lucaのプロジェクト観察' : 'Project observation from Luca'}>
-    <span><b>Luca</b>{notice.text}{notice.title && <small className="luca-observation-source">{notice.title}</small>}</span>
+    <span><b>Luca</b>{notice.text}{notice.title && <small className={showInsight ? 'luca-observation-reason' : 'luca-observation-source'}>{notice.title}</small>}</span>
     <button type="button" onClick={discuss}>{ja ? 'ルカに相談' : 'Discuss with Luca'}</button>
     <button type="button" className="observation-dismiss" aria-label={ja ? '観察を閉じる' : 'Dismiss observation'} onClick={notice.acknowledge}><X aria-hidden="true" /></button>
+    {showInsight && <details key={insight.id} className="luca-observation-evidence">
+      <summary>{ja ? '根拠を開く' : 'Open evidence'}</summary>
+      <ul>{evidence.map(item => <li key={item.citation}>{item.open
+        ? <button type="button" onClick={item.open}>{item.label}</button>
+        : item.label}</li>)}</ul>
+    </details>}
     {fullDraftFor === notice.id && <small role="status">{ja ? 'Lucaの下書きを短くすると、相談内容を追加できます。' : 'Shorten your Luca draft to make room for the observation.'}</small>}
   </aside>;
 }

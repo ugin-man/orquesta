@@ -545,6 +545,13 @@ function WorkSurface({
   );
 }
 
+function focusProjectRecord(id: string) {
+  const record = document.getElementById(`project-record-${id}`);
+  if (!record) return;
+  record.focus({ preventScroll: true });
+  record.scrollIntoView?.({ block: 'nearest' });
+}
+
 function MapView({
   state,
   store,
@@ -552,14 +559,19 @@ function MapView({
   sessionState,
   onSessionStateChange,
   activityPath,
+  recordId,
 }: Pick<WorkspaceViewProps, 'state' | 'store' | 'locale'> & {
   sessionState?: OrquestaMapSessionState;
   onSessionStateChange(state: OrquestaMapSessionState): void;
   activityPath?: string;
+  recordId?: string;
 }) {
   const snapshot = state.snapshot!;
-  const [mapLayer, setMapLayer] = useState<'project' | 'agents'>(activityPath ? 'project' : 'agents');
+  const [mapLayer, setMapLayer] = useState<'project' | 'agents'>(activityPath || recordId ? 'project' : 'agents');
   const [fileSearch, setFileSearch] = useState(activityPath);
+  useEffect(() => {
+    if (recordId && mapLayer === 'project') focusProjectRecord(recordId);
+  }, [recordId, mapLayer]);
   const requests = useOrchestrationRequests(state, store, mapLayer === 'project');
   const [inspectedAgentId, setInspectedAgentId] = useState<string | null>(null);
   const inspectedAgent = inspectedAgentId ? snapshot.agents.find((agent) => agent.id === inspectedAgentId) ?? null : null;
@@ -580,7 +592,8 @@ function MapView({
         {mapLayer === 'project' ? <ProjectMapPanel key={snapshot.project.id} snapshot={snapshot} locale={locale}
           requests={requests.items} plansLoading={requests.loading} plansUnavailable={Boolean(requests.error)}
           fileSearch={fileSearch} onFindFile={setFileSearch} onClearFileSearch={() => setFileSearch(undefined)}
-          observation={<LucaProjectObservation key={snapshot.project.id} snapshot={snapshot} store={store} locale={locale} />}
+          observation={<LucaProjectObservation key={snapshot.project.id} snapshot={snapshot} store={store} locale={locale}
+            openRecord={focusProjectRecord} openFile={setFileSearch} />}
         /> : <OrquestaMap
           key={snapshot.project.id}
           snapshot={snapshot}
@@ -1051,11 +1064,19 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
   const [dismissedProjectGuideIds, setDismissedProjectGuideIds] = useState<Set<string>>(() => new Set());
   const [mapSessionStates, setMapSessionStates] = useState<Record<string, OrquestaMapSessionState>>({});
   const [fileTarget, setFileTarget] = useState<{ projectId: string; path: string } | null>(null);
+  const [recordTarget, setRecordTarget] = useState<{ projectId: string; recordId: string } | null>(null);
   const snapshot = state.snapshot;
   const projectId = snapshot?.project.id;
   const findFile = useCallback((path: string) => {
     if (!projectId) return;
+    setRecordTarget(null);
     setFileTarget({ projectId, path });
+    store.setRoute('map');
+  }, [projectId, store]);
+  const findRecord = useCallback((recordId: string) => {
+    if (!projectId) return;
+    setFileTarget(null);
+    setRecordTarget({ projectId, recordId });
     store.setRoute('map');
   }, [projectId, store]);
   const selectedAgent = useMemo(() => snapshot?.agents.find((agent) => agent.id === state.selectedAgentId) ?? snapshot?.agents[0] ?? null, [snapshot, state.selectedAgentId]);
@@ -1086,7 +1107,8 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
   const renderedRoute = inactive ? 'work' : state.route;
   useEffect(() => {
     if (renderedRoute !== 'map' || fileTarget?.projectId !== snapshot?.project.id) setFileTarget(null);
-  }, [renderedRoute, snapshot?.project.id, fileTarget]);
+    if (renderedRoute !== 'map' || recordTarget?.projectId !== snapshot?.project.id) setRecordTarget(null);
+  }, [renderedRoute, snapshot?.project.id, fileTarget, recordTarget]);
   const storedNavigationCompact = state.settings?.navigationCompact ?? true;
   const navigationExpandedPreference = navigationExpandedIntent ?? !storedNavigationCompact;
   const navigationExpanded = !inactive && (navigationResizeActive || navigationExpandedPreference);
@@ -1313,7 +1335,8 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
           <WorkSurface state={state} store={store} locale={locale} selectedAgent={selectedAgent} selectedAttention={selectedAttention}
             findFile={findFile} />
           <div className="ledger-composer-slot">
-            {snapshot && <LucaProjectObservation key={snapshot.project.id} snapshot={snapshot} store={store} locale={locale} />}
+            {snapshot && <LucaProjectObservation key={snapshot.project.id} snapshot={snapshot} store={store} locale={locale}
+              openRecord={findRecord} openFile={findFile} />}
             <Composer state={state} store={store} locale={locale} guideDismissed={guideDismissed} onDismissGuide={dismissProjectGuide} />
           </div>
         </main>
@@ -1321,6 +1344,7 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
         {renderedRoute === 'map' && snapshot && <MapView
           key={snapshot.project.id}
           activityPath={fileTarget?.projectId === snapshot.project.id ? fileTarget.path : undefined}
+          recordId={recordTarget?.projectId === snapshot.project.id ? recordTarget.recordId : undefined}
           state={state}
           store={store}
           locale={locale}
