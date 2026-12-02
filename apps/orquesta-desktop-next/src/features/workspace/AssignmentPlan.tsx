@@ -24,7 +24,7 @@ export function requestInFlight(item: AssistantRequestItem): boolean {
     && (!item.execution || ['preparing', 'working', 'revising', 'reviewing', 'unknown'].includes(item.execution.state));
 }
 
-export function AssignmentPlan({ item, ja }: { item: AssistantRequestItem; ja: boolean }) {
+export function AssignmentPlan({ item, ja, onOpenArtifact }: { item: AssistantRequestItem; ja: boolean; onOpenArtifact?: (path: string) => void }) {
   const planning = item.planning;
   if (!planning) return null;
   const labels = ja ? { queued: '統括者へ引き継ぎ待ち', planning: '統括者が担当案を作成中', ready: '担当案ができました', failed: '担当案を受け取れませんでした', unknown: '実行状況を確認できません。重複を避けて再送していません。', superseded: '変更前の依頼に対する担当案です' }
@@ -32,7 +32,7 @@ export function AssignmentPlan({ item, ja }: { item: AssistantRequestItem; ja: b
   const proposal = planning.proposal;
   return <section className="assignment-plan" data-state={planning.state} aria-label={ja ? '担当案' : 'Assignment proposal'}>
     <p className="assignment-plan-state" role="status">{planning.activity ? assignmentActivityCopy(planning.activity, 'plan', ja) : labels[planning.state]}</p>
-    {item.execution && <ExecutionResult item={item} ja={ja} />}
+    {item.execution && <ExecutionResult item={item} ja={ja} onOpenArtifact={onOpenArtifact} />}
     {proposal && <details><summary>{ja ? '担当案を見る' : 'View assignment proposal'}</summary>
       <p>{proposal.summary}</p>
       <h4>{ja ? '完了の条件' : 'Completion criteria'}</h4><ul>{proposal.acceptanceCriteria.map((text, i) => <li key={i}>{text}</li>)}</ul>
@@ -57,7 +57,7 @@ export function AssignmentPlan({ item, ja }: { item: AssistantRequestItem; ja: b
   </section>;
 }
 
-export function ExecutionResult({ item, ja }: { item: AssistantRequestItem; ja: boolean }) {
+export function ExecutionResult({ item, ja, onOpenArtifact }: { item: AssistantRequestItem; ja: boolean; onOpenArtifact?: (path: string) => void }) {
   const work = item.execution;
   const labels = ja ? { preparing: '専門家を準備中', working: '専門家が作業中', revising: '専門家が修正中', reviewing: '統括者が結果を確認中', completed: '完了 · 統括者が確認済み', needs_revision: '相談が必要', failed: '作業が止まりました', unknown: '実行状況を確認中 · 再送はしていません', cancelled: '取り下げました' }
     : { preparing: 'Preparing specialist', working: 'Specialist working', revising: 'Specialist revising', reviewing: 'Coordinator reviewing', completed: 'Completed · reviewed by coordinator', needs_revision: 'Your input is needed', failed: 'Work stopped', unknown: 'Checking delivery · not resent', cancelled: 'Withdrawn' };
@@ -72,7 +72,7 @@ export function ExecutionResult({ item, ja }: { item: AssistantRequestItem; ja: 
           ? assignmentActivityCopy(step.activity, step.activityOwner === 'coordinator' ? 'review' : step.status === 'revising' ? 'revision' : 'work', ja) : stepLabels[step.status]}</span>
         {step.result && <p>{step.result}</p>}
       </li>)}</ol>
-    </details><WorkEvidence work={work} ja={ja} /></>;
+    </details><WorkEvidence work={work} ja={ja} onOpenArtifact={onOpenArtifact} /></>;
   }
   const summary = work.review?.summary ?? work.failure?.error ?? work.cancelled?.reason;
   return <section className="execution-result" aria-label={ja ? '作業結果' : 'Work result'}>
@@ -80,6 +80,6 @@ export function ExecutionResult({ item, ja }: { item: AssistantRequestItem; ja: 
       ? assignmentActivityCopy(work.activity, work.activityOwner === 'coordinator' ? 'review' : work.state === 'revising' ? 'revision' : 'work', ja) : labels[work.state]}{work.registered && <> · {work.registered.title}</>}</p>
     {summary && <p>{summary}</p>}
     {!work.review && work.result?.summary && <p>{work.result.summary}</p>}
-    <WorkEvidence work={work} ja={ja} />
+    <WorkEvidence work={work} ja={ja} onOpenArtifact={onOpenArtifact} />
   </section>;
 }

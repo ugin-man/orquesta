@@ -1491,7 +1491,7 @@ describe('Desktop Next work-first shell', () => {
     expect(notice()).toHaveTextContent(copy.whyNow);
     await user.click(within(notice()).getByText('Open evidence'));
     await user.click(within(notice()).getByRole('button', { name: live.title }));
-    expect(await screen.findByRole('complementary', { name: 'Decisions & trials' })).toContainElement(document.activeElement as HTMLElement);
+    expect(await screen.findByRole('complementary', { name: 'Selected record' })).toContainElement(document.activeElement as HTMLElement);
     expect(document.activeElement).toHaveTextContent(live.title);
     await user.click(within(notice()).getByRole('button', { name: 'Discuss with Luca' }));
     const dialog = screen.getByRole('dialog', { name: 'Luca' });
@@ -1585,7 +1585,8 @@ describe('Desktop Next work-first shell', () => {
     expect(consultButton()).toBeNull();
     await user.click(screen.getByRole('button', { name: 'MAP' }));
     await user.click(within(screen.getByRole('navigation', { name: 'Map layer' })).getByRole('button', { name: 'PROJECT' }));
-    expect(await screen.findByRole('complementary', { name: 'Decisions & trials' })).toHaveTextContent(trial.title);
+    await user.click(within(await screen.findByRole('region', { name: 'Plan relationships' })).getByRole('button', { name: trial.title }));
+    expect(screen.getByRole('complementary', { name: 'Selected record' })).toHaveTextContent(trial.title);
     expect(consultButton()).toBeNull();
   });
 
