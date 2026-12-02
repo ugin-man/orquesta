@@ -5,7 +5,31 @@ import {
   parseConversationSnapshot,
   parseHistoryConversationPage,
   parseVoiceStatus,
+  parseWorkspaceSnapshot,
 } from '../src/domain/validation';
+import { previewSnapshot } from '../src/testing/preview-client';
+
+test('keeps the original record cited by Luca beyond the recent map window', () => {
+  const older = {
+    id: 'decision:step-free', kind: 'decision', title: 'Keep access step-free.',
+    createdAt: '2026-10-01T00:00:00.000Z', details: 'The east entrance route must accommodate wheelchair users.',
+  };
+  const recent = Array.from({ length: 4_100 }, (_, index) => ({
+    ...older, id: `record-${index}`, title: 'Collections update',
+  }));
+  const copy = { title: 'Confirm access', whyNow: 'New signs list stairs only.', question: 'Which entrance route should the signs show?' };
+  const snapshot = parseWorkspaceSnapshot({
+    ...previewSnapshot,
+    projectMap: { files: [], activities: [older, ...recent] },
+    projectInsight: {
+      id: 'b'.repeat(64), ja: copy, en: copy,
+      evidence: [{ kind: 'record', recordId: older.id }],
+    },
+  });
+  expect(snapshot.projectMap?.activitiesPartial).toBe(true);
+  expect(snapshot.projectMap?.activities).toHaveLength(4_097);
+  expect(snapshot.projectMap?.activities[0]).toMatchObject(older);
+});
 
 const RECEIPT = '<orquesta_foundation_receipt version="1" agent_id="orchestrator" status="accepted" />';
 

@@ -1440,34 +1440,34 @@ describe('Desktop Next work-first shell', () => {
     expect(screen.getByLabelText('Project start tip')).toBeInTheDocument();
   });
 
-  test('opens the original records for an inferred insight and keeps both drafts', async () => {
+  test('opens the older library decision and remembers the consultation for that project after remount', async () => {
     const user = userEvent.setup();
     const client = new PreviewDesktopClient();
     const send = vi.spyOn(client, 'sendMessage');
-    const cached: ProjectActivityEntry = {
-      id: 'decision:cache', kind: 'decision', title: 'Use prices cached for up to 24 hours at checkout.',
-      source: 'catalog-message', actor: 'catalog-owner', evidenceRefs: [], links: [], planStatus: null, supersedes: [],
+    const original: ProjectActivityEntry = {
+      id: 'decision:library-access', kind: 'decision', title: 'Publish a step-free route from the library east entrance.',
+      source: 'access-review', actor: 'accessibility-owner', createdAt: '2026-10-01T11:00:00.000Z', details: 'Keep the east entrance route wheelchair accessible.', evidenceRefs: [], links: [], planStatus: null, supersedes: [],
     };
-    const live: ProjectActivityEntry = {
-      ...cached, id: 'decision:checkout', title: 'Always show the latest price at checkout.',
-      source: 'checkout-message', actor: 'checkout-owner',
+    const revised: ProjectActivityEntry = {
+      ...original, id: 'decision:library-signage', title: 'Publish only the east entrance stairs route.', createdAt: '2026-10-29T11:00:00.000Z', details: 'This is the route listed on the sign for next week.',
+      source: 'signage-review', actor: 'signage-owner',
     };
     const copy = {
-      title: 'Price freshness needs a decision',
-      whyNow: 'Checkout and catalog recorded different freshness requirements.',
-      question: 'Which price freshness rule should checkout follow?',
+      title: 'Confirm the library east entrance route',
+      whyNow: 'The new signs conflict with the step-free library entrance policy.',
+      question: 'Which east entrance route should the new library signs show?',
     };
     const snapshot: WorkspaceSnapshot = {
-      ...previewSnapshot, projectMap: { files: [], activities: [cached, live] },
-      projectInsight: { id: 'd'.repeat(64), ja: copy, en: copy, evidence: [
-        { kind: 'record', recordId: cached.id }, { kind: 'record', recordId: live.id },
+      ...previewSnapshot, projectMap: { files: [], activities: [original, revised] },
+      projectInsight: { id: '4'.repeat(64), ja: copy, en: copy, evidence: [
+        { kind: 'record', recordId: original.id }, { kind: 'record', recordId: revised.id },
       ] },
     };
     vi.spyOn(client, 'readSnapshot').mockResolvedValue(snapshot);
-    render(<App client={client} />);
+    const view = render(<App client={client} />);
     await screen.findByRole('region', { name: 'Work conversation' });
     const main = () => screen.getByRole('textbox', { name: 'Instruction to agent' });
-    fireEvent.change(main(), { target: { value: 'Draft catalog release notes.' } });
+    fireEvent.change(main(), { target: { value: 'Draft the library opening notice.' } });
     await user.click(screen.getByRole('button', { name: 'Luca' }));
     fireEvent.change(within(screen.getByRole('dialog', { name: 'Luca' })).getByRole('textbox'), { target: { value: 'Check launch timing too.' } });
     await user.click(screen.getByRole('button', { name: 'Close Luca' }));
@@ -1475,21 +1475,35 @@ describe('Desktop Next work-first shell', () => {
     const notice = () => screen.getByRole('complementary', { name: 'Project observation from Luca' });
     expect(notice()).toHaveTextContent(copy.whyNow);
     await user.click(within(notice()).getByText('Open evidence'));
-    await user.click(within(notice()).getByRole('button', { name: live.title }));
+    await user.click(within(notice()).getByRole('button', { name: original.title }));
     expect(await screen.findByRole('complementary', { name: 'Decisions & trials' })).toContainElement(document.activeElement as HTMLElement);
-    expect(document.activeElement).toHaveTextContent(live.title);
+    expect(document.activeElement).toHaveTextContent(original.title);
     await user.click(within(notice()).getByRole('button', { name: 'Discuss with Luca' }));
     const dialog = screen.getByRole('dialog', { name: 'Luca' });
     const draft = (within(dialog).getByRole('textbox') as HTMLTextAreaElement).value;
     expect(draft).toContain('Check launch timing too.\n\n');
     expect(draft).toContain(copy.question);
-    expect(draft).toContain(cached.id);
-    expect(draft).toContain(live.id);
+    expect(draft).toContain(original.id);
+    expect(draft).toContain(revised.id);
+    expect(draft).toContain('Keep the east entrance route wheelchair accessible.');
+    expect(draft).toContain('2026-10-01');
     expect(send).not.toHaveBeenCalled();
     await user.click(within(dialog).getByRole('button', { name: 'Close Luca' }));
     await user.click(screen.getByRole('button', { name: 'WORK' }));
-    expect(main()).toHaveValue('Draft catalog release notes.');
+    expect(main()).toHaveValue('Draft the library opening notice.');
     act(() => client.emitScenarioEvent({ type: 'snapshot', snapshot }));
+    expect(screen.queryByRole('complementary', { name: 'Project observation from Luca' })).toBeNull();
+    view.unmount();
+    const reopened = new PreviewDesktopClient();
+    render(<App client={reopened} />);
+    await screen.findByRole('region', { name: 'Work conversation' });
+    act(() => reopened.emitScenarioEvent({ type: 'snapshot', snapshot }));
+    expect(screen.queryByRole('complementary', { name: 'Project observation from Luca' })).toBeNull();
+    act(() => reopened.emitScenarioEvent({ type: 'snapshot', snapshot: {
+      ...snapshot, project: { ...snapshot.project, rootPath: 'C:/Projects/another-library' },
+    } }));
+    expect(notice()).toHaveTextContent(copy.title);
+    act(() => reopened.emitScenarioEvent({ type: 'snapshot', snapshot }));
     expect(screen.queryByRole('complementary', { name: 'Project observation from Luca' })).toBeNull();
   });
 

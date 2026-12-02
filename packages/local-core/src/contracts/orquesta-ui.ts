@@ -420,6 +420,7 @@ export interface ProjectMapUiSnapshot {
   files: ProjectMapFileUi[];
   filesSource?: 'inventory' | 'filesystem';
   filesPartial?: boolean;
+  activitiesPartial?: boolean;
   activities: ProjectActivityUi[];
   testFiles: { count: number; evidenceRefs: string[] } | null;
 }

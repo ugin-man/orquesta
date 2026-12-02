@@ -66,6 +66,31 @@ function offlineSnapshot(snapshot: OrquestaUiSnapshot, reason: string): Orquesta
   };
 }
 
+function visibleSnapshot(snapshot: OrquestaUiSnapshot): OrquestaUiSnapshot {
+  const map = snapshot.projectMap;
+  if (!map?.activities.length) return structuredClone(snapshot);
+  // Leave room in the native snapshot frame for the rest of the workspace.
+  const maxActivityBytes = 1_048_576;
+  const cited = new Set(snapshot.projectInsight?.evidence.flatMap(ref => ref.kind === 'record' ? [ref.recordId] : []));
+  const selected = new Set<number>();
+  let bytes = 0;
+  for (const [index, entry] of map.activities.entries()) {
+    if (cited.has(entry.id)) {
+      selected.add(index);
+      bytes += Buffer.byteLength(JSON.stringify(entry)) + 1;
+    }
+  }
+  for (let index = map.activities.length - 1; index >= 0 && selected.size < 4_096; index -= 1) {
+    if (selected.has(index)) continue;
+    bytes += Buffer.byteLength(JSON.stringify(map.activities[index])) + 1;
+    if (bytes > maxActivityBytes) break;
+    selected.add(index);
+  }
+  if (selected.size === map.activities.length) return structuredClone(snapshot);
+  const activities = [...selected].sort((left, right) => left - right).map(index => map.activities[index]);
+  return structuredClone({ ...snapshot, projectMap: { ...map, activities, activitiesPartial: true } });
+}
+
 export class RepositoryRuntime {
   readonly #readSnapshot: (rootPath: string, projectId?: string) => Promise<OrquestaUiSnapshot>;
   readonly #watchDirectory: NonNullable<RepositoryRuntimeOptions['watchDirectory']>;
@@ -131,18 +156,23 @@ export class RepositoryRuntime {
     const next = await this.#projectSnapshot(input.rootPath, input.projectId);
     if (watchGeneration !== this.#watchGeneration) throw new Error('repository_selection_superseded');
     if (next.project.id !== input.projectId) throw new Error('repository_project_identity_mismatch');
+    const rootPath = next.project.rootPathLabel ?? input.rootPath;
+    if (this.#insights && next.agents.some(agent => agent.id === 'orquesta-admin')) {
+      await this.#insights.restore(rootPath, input.projectId);
+      if (watchGeneration !== this.#watchGeneration) throw new Error('repository_selection_superseded');
+    }
     this.#projectId = input.projectId;
     this.#snapshot = structuredClone(next);
     this.#initialized = true;
     this.#projectInsight();
-    this.#rootPath = next.project.rootPathLabel ?? input.rootPath;
+    this.#rootPath = rootPath;
     if (this.#startWatching(this.#rootPath, watchGeneration)) {
       this.#snapshot.project.repositoryDisplayState = 'watching';
     }
     void this.refreshAvailableSkills();
     this.#watchProjectFiles(this.#rootPath, watchGeneration);
     this.scheduleProjectFiles(0);
-    return structuredClone(this.#snapshot);
+    return this.getSnapshot();
   }
 
   selectUninitialized(input: { projectId: string; rootPath: string }): OrquestaUiSnapshot {
@@ -234,7 +264,7 @@ export class RepositoryRuntime {
 
   getSnapshot(): OrquestaUiSnapshot {
     if (!this.#snapshot) throw new Error('No Orquesta repository is selected');
-    return structuredClone(this.#snapshot);
+    return visibleSnapshot(this.#snapshot);
   }
 
   scheduleComposerMcpRefresh(threadId: string): void {
@@ -331,13 +361,13 @@ export class RepositoryRuntime {
       } catch (error) {
         next = offlineSnapshot(current, error instanceof Error ? error.message : String(error));
       }
-      if (generation !== this.#watchGeneration) return structuredClone(this.#snapshot ?? current);
+      if (generation !== this.#watchGeneration) return visibleSnapshot(this.#snapshot ?? current);
       this.#snapshot = next;
       if (this.#inventory) this.#snapshot.projectMap = { activities: [], ...next.projectMap, ...this.#inventory };
       this.#snapshot.availableComposerCapabilities = this.#skills;
       this.#snapshot.composerCapabilityConversation = this.#catalogConversation;
       this.#emit();
-      return structuredClone(this.#snapshot);
+      return this.getSnapshot();
     })();
     this.#activeRefreshes.add(refresh);
     try {
@@ -355,7 +385,8 @@ export class RepositoryRuntime {
     this.#clearRefreshTimer();
     this.#closeWatchers();
     await Promise.allSettled([
-      ...this.#activeRefreshes
+      ...this.#activeRefreshes,
+      this.#insights?.flush()
     ]);
     if (!keepSubscriptions) this.#listeners.clear();
     this.#projectId = null;
@@ -445,7 +476,7 @@ export class RepositoryRuntime {
   #emit(): void {
     if (!this.#snapshot) return;
     this.#projectInsight();
-    for (const listener of this.#listeners) listener(structuredClone(this.#snapshot));
+    for (const listener of this.#listeners) listener(visibleSnapshot(this.#snapshot));
   }
 
 }

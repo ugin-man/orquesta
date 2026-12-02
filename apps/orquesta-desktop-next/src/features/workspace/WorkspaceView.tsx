@@ -592,7 +592,7 @@ function MapView({
         {mapLayer === 'project' ? <ProjectMapPanel key={snapshot.project.id} snapshot={snapshot} locale={locale}
           requests={requests.items} plansLoading={requests.loading} plansUnavailable={Boolean(requests.error)}
           fileSearch={fileSearch} onFindFile={setFileSearch} onClearFileSearch={() => setFileSearch(undefined)}
-          observation={<LucaProjectObservation key={snapshot.project.id} snapshot={snapshot} store={store} locale={locale}
+          observation={<LucaProjectObservation key={JSON.stringify([snapshot.project.id, snapshot.project.rootPath])} snapshot={snapshot} store={store} locale={locale}
             openRecord={focusProjectRecord} openFile={setFileSearch} />}
         /> : <OrquestaMap
           key={snapshot.project.id}
@@ -1335,7 +1335,7 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
           <WorkSurface state={state} store={store} locale={locale} selectedAgent={selectedAgent} selectedAttention={selectedAttention}
             findFile={findFile} />
           <div className="ledger-composer-slot">
-            {snapshot && <LucaProjectObservation key={snapshot.project.id} snapshot={snapshot} store={store} locale={locale}
+            {snapshot && <LucaProjectObservation key={JSON.stringify([snapshot.project.id, snapshot.project.rootPath])} snapshot={snapshot} store={store} locale={locale}
               openRecord={findRecord} openFile={findFile} />}
             <Composer state={state} store={store} locale={locale} guideDismissed={guideDismissed} onDismissGuide={dismissProjectGuide} />
           </div>

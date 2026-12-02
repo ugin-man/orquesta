@@ -1,13 +1,16 @@
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import executionKernel from '@orquesta/execution-kernel';
+import { appendProjectActivity } from '@orquesta/project-structure/src/activity-ledger.js';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { projectSnapshotFromDocuments, readRepositorySnapshot } from './repository-reader';
 import { RepositoryRuntime } from './repository-runtime';
 import { DesktopCodexService, type CanonicalCodexAdapter } from './desktop-codex-service';
 import { recordDirectProjectDecision } from './direct-project-decisions';
+import { LucaInsightStore } from './luca-insight-store';
+import type { LucaInferenceRequest } from './luca-project-insights';
 import { establishRuntimeBinding, readRuntimeBindingEvidence } from './runtime-binding-store';
 
 const temporaryRoots: string[] = [];
@@ -656,6 +659,91 @@ describe('repository reader', () => {
     expect(await readFile(path.join(state, 'agents.json'))).toEqual(agentsBytes);
     expect(await readFile(path.join(state, 'placement-tasks.json'))).toEqual(tasksBytes);
   });
+
+  test('retrieves a month-old library access policy across restarts and retires the resolved conflict', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'orquesta-library-access-'));
+    const otherRoot = await mkdtemp(path.join(os.tmpdir(), 'orquesta-other-library-'));
+    temporaryRoots.push(root, otherRoot);
+    await Promise.all([writeLiveAuthority(root), writeLiveAuthority(otherRoot)]);
+    const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+    const olderId = 'decision:library-access';
+    const olderTitle = '図書館の東口案内には段差のない入口を掲載する。';
+    const laterTitle = '図書館の東口案内には階段入口だけを掲載する。';
+    const author = { agent_id: 'p3-specialist-012345abcdef-1' };
+    appendProjectActivity(root, {
+      id: olderId, kind: 'decision', title: olderTitle, created_at: daysAgo(28), project_id: PROJECT_ID,
+      details: '車いすで入館できる経路を案内する。', author, source: { message_ref: 'access-review' },
+    });
+    for (let index = 0; index < 120; index += 1) {
+      appendProjectActivity(root, {
+        id: `record:collection-${index}`, kind: 'decision', title: `蔵書分類ラベルの色を決める ${index}`,
+        details: '分類済み。'.repeat(620),
+        created_at: daysAgo(14), project_id: PROJECT_ID, author, source: { message_ref: `label-${index}` },
+      });
+    }
+    const generate = vi.fn(async (request: LucaInferenceRequest) => {
+      const { records } = request.input as { records: Array<{ id: string; title: string; actor: string; changed: boolean; evidenceId: string }> };
+      expect(records.length).toBeLessThanOrEqual(24);
+      const prior = records.find(record => record.id === olderId);
+      const newer = records.find(record => record.title === laterTitle);
+      if (records.some(record => record.id === 'decision:library-resolution')) return { show: false };
+      expect(prior?.changed).toBe(false);
+      expect(newer?.changed).toBe(true);
+      expect(prior?.actor).not.toBe(newer?.actor);
+      expect(records).toHaveLength(2);
+      const copy = { title: '東口の案内を確認', whyNow: '新しい階段入口の案内と、段差のない経路を案内する方針が食い違っています。', question: 'どちらの経路を東口の案内に載せますか？' };
+      return { show: true, ja: copy, en: copy, evidenceIds: [prior?.evidenceId, newer?.evidenceId] };
+    });
+    const startRepository = () => {
+      const repository = new RepositoryRuntime({ inferProjectInsight: generate });
+      repository.setInsightProviderConnected(true);
+      return repository;
+    };
+    let repository = startRepository();
+    const open = (rootPath = root) => repository.select({ rootPath, projectId: PROJECT_ID });
+    try {
+      const initial = await open();
+      expect(initial.projectInsight).toBeUndefined();
+      expect(initial.projectMap?.activitiesPartial).toBe(true);
+      expect(initial.projectMap?.activities.some(entry => entry.id === olderId)).toBe(false);
+      await repository.stop();
+      expect(generate).not.toHaveBeenCalled();
+      const newer = recordDirectProjectDecision(root, {
+        projectId: PROJECT_ID, agentId: 'p3-specialist-012345abcdef-2',
+        messageId: 'signage-review', threadId: 'signage', turnId: 'signage-turn',
+      }, { summary: laterTitle, details: '印刷に使う東口案内の地図を確定する。', evidence: [] });
+
+      repository = startRepository();
+      await open();
+      await vi.waitFor(() => expect(repository.getSnapshot().projectInsight?.evidence).toEqual([
+        { kind: 'record', recordId: olderId }, { kind: 'record', recordId: newer.id },
+      ]), { timeout: 5_000 });
+      expect(repository.getSnapshot().projectMap?.activities.some(entry => entry.id === olderId)).toBe(true);
+      const insightId = repository.getSnapshot().projectInsight?.id;
+      await repository.stop();
+      const checkpointPath = '.orquesta/project/derived/luca-insights';
+      await cp(path.join(root, checkpointPath), path.join(otherRoot, checkpointPath), { recursive: true });
+      expect(await new LucaInsightStore(otherRoot, PROJECT_ID).read()).toBeUndefined();
+
+      repository = startRepository();
+      expect((await open(otherRoot)).projectInsight).toBeUndefined();
+      expect((await open()).projectInsight?.id).toBe(insightId);
+      expect(generate).toHaveBeenCalledTimes(1);
+      await repository.stop();
+      appendProjectActivity(root, {
+        id: 'decision:library-resolution', kind: 'decision', title: '東口案内には段差のない入口を載せることに決定。',
+        project_id: PROJECT_ID, author, source: { message_ref: 'resolved-access-route' },
+        causal_links: [olderId, newer.id].map(activity_id => ({ relationship: 'supersedes', activity_id })),
+      });
+      repository = startRepository();
+      expect((await open()).projectInsight).toBeUndefined();
+      await vi.waitFor(() => expect(generate).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      expect(generate.mock.calls[1][0].input).toMatchObject({ records: [{ id: 'decision:library-resolution', changed: true }] });
+      expect((await repository.refresh()).projectInsight).toBeUndefined();
+    } finally {
+      await repository.stop();
+    }
+  }, 15_000);
 
   test('assesses two independent project decisions through the native inference path', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'orquesta-price-cache-'));
