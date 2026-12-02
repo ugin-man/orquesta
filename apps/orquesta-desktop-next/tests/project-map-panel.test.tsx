@@ -1,6 +1,5 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, test, vi } from 'vitest';
-import { createInitialApplicationState } from '../src/application/state';
 import { LucaProjectObservation } from '../src/features/workspace/LucaProjectObservation';
 import { ProjectMapPanel } from '../src/features/workspace/ProjectMapPanel';
 import { previewSnapshot } from '../src/testing/preview-client';
@@ -49,7 +48,7 @@ describe('ProjectMapPanel', () => {
     expect(screen.getByText(/No persisted decisions or trials/)).toBeInTheDocument();
   });
 
-  test('opens Luca with the newly added test path and keeps both conversation drafts', () => {
+  test('passes the newly added test path to Luca', () => {
     const project = { ...previewSnapshot.project, id: 'luca-test-growth' };
     localStorage.removeItem(`orquesta:test-growth:${project.id}`);
     const before = Array.from({ length: 10 }, (_, index) => `tests/existing-${index}.test.ts`);
@@ -57,19 +56,15 @@ describe('ProjectMapPanel', () => {
       filesSource: 'filesystem' as const, files: paths.map(path => ({ path, kind: 'file' as const, testFile: true })),
       activities: [], testFiles: { count: paths.length, evidenceRefs: paths.slice(0, 8) },
     } });
-    const state = { ...createInitialApplicationState(), selectedProjectId: project.id, draft: 'my main draft', supportDraft: 'my Luca draft' };
-    const store = { getState: () => state, openSupport: vi.fn((id: string) => { state.supportAgentId = id; }),
-      setSupportDraft: vi.fn((draft: string) => { state.supportDraft = draft; }) };
+    const store = { openSupportWithContext: vi.fn<(projectId: string, agentId: string, context: string) => 'opened'>(() => 'opened') };
     const ui = render(<LucaProjectObservation snapshot={snapshotFor(before)} locale="ja" store={store} />);
     expect(screen.queryByRole('button', { name: 'ルカに相談' })).toBeNull();
     ui.rerender(<LucaProjectObservation snapshot={snapshotFor([...before, 'tests/追加.test.ts'])} locale="ja" store={store} />);
     fireEvent.click(screen.getByRole('button', { name: 'ルカに相談' }));
-    expect(store.openSupport).toHaveBeenCalledWith('orquesta-admin');
-    expect(state.supportDraft).toContain('my Luca draft\n\n');
-    expect(state.supportDraft).toContain('10 件から 11 件');
-    expect(state.supportDraft).toContain('tests/追加.test.ts');
-    expect(state.supportDraft).not.toContain('existing-0');
-    expect(state.draft).toBe('my main draft');
+    expect(store.openSupportWithContext).toHaveBeenCalledWith(project.id, 'orquesta-admin', expect.stringContaining('10 件から 11 件'));
+    const context = store.openSupportWithContext.mock.calls[0]?.[2];
+    expect(context).toContain('tests/追加.test.ts');
+    expect(context).not.toContain('existing-0');
     expect(screen.queryByRole('button', { name: 'ルカに相談' })).toBeNull();
   });
 });

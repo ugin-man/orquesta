@@ -589,6 +589,7 @@ export function parseWorkspaceSnapshot(value: unknown): WorkspaceSnapshot {
   const projectMap: WorkspaceSnapshot['projectMap'] = isRecord(value.projectMap) ? {
     filesSource: value.projectMap.filesSource === 'filesystem' ? 'filesystem' : 'inventory',
     filesPartial: value.projectMap.filesPartial === true || (Array.isArray(value.projectMap.files) && value.projectMap.files.length > 10_000),
+    activitiesPartial: Array.isArray(value.projectMap.activities) && value.projectMap.activities.length > 4_096,
     testFiles: isRecord(value.projectMap.testFiles) && nonNegativeInteger(value.projectMap.testFiles.count)
       ? { count: value.projectMap.testFiles.count, evidenceRefs: Array.isArray(value.projectMap.testFiles.evidenceRefs)
           ? value.projectMap.testFiles.evidenceRefs.filter((ref): ref is string => typeof ref === 'string').slice(0, 8) : [] }

@@ -2,7 +2,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { App } from '../src/App';
-import type { ConversationActivityCursor, ConversationCursor, ConversationReadCheckpoint, DesktopEvent, HistoryConversationPage, NativeSettings, ProjectBootstrapResult, ProjectSummary, RendererAuthority, RuntimeAuthority, VoiceStatus, WorkflowCatalog, WorkspaceSnapshot } from '../src/domain/models';
+import type { ConversationActivityCursor, ConversationCursor, ConversationReadCheckpoint, DesktopEvent, HistoryConversationPage, NativeSettings, ProjectActivityEntry, ProjectBootstrapResult, ProjectSummary, RendererAuthority, RuntimeAuthority, VoiceStatus, WorkflowCatalog, WorkspaceSnapshot } from '../src/domain/models';
+import { MESSAGE_TEXT_MAX_LENGTH_HINT } from '../src/domain/validation';
 import {
   conversationMessageToThreadMessage,
   loadOlderWithScrollAnchor,
@@ -1288,6 +1289,85 @@ describe('Desktop Next work-first shell', () => {
     view.unmount();
     render(renderWorkspace(projectA));
     expect(screen.getByLabelText('Project start tip')).toBeInTheDocument();
+  });
+
+  test('carries a recorded invoice trial into Luca while preserving both drafts', async () => {
+    const user = userEvent.setup();
+    const client = new PreviewDesktopClient();
+    const sendMessage = vi.spyOn(client, 'sendMessage').mockResolvedValue({
+      receipt: { dispatchId: 'trial-review', threadId: 'luca', turnId: 'review-turn' },
+      dispatchRecovery: null,
+    });
+    const decision: ProjectActivityEntry = {
+      id: 'decision:unit-tax', kind: 'decision', title: 'Round tax on each unit.',
+      source: 'rounding-policy', actor: 'p3-assistant', evidenceRefs: [], links: [],
+      planStatus: null, supersedes: [],
+    };
+    const trial: ProjectActivityEntry = {
+      ...decision, id: 'trial:invoice-tax', kind: 'trial', source: 'rounding-result',
+      title: 'Unit rounding charged 3¢ and invoice rounding charged 2¢.',
+      evidenceRefs: ['rounding-result.json'], supersedes: [decision.id],
+    };
+    const resolved: ProjectActivityEntry = {
+      ...decision, id: 'decision:invoice-tax', title: 'Round once per invoice.', supersedes: [trial.id],
+    };
+    vi.spyOn(client, 'readSnapshot').mockResolvedValue({
+      ...previewSnapshot, projectMap: { files: [], activities: [decision, trial] },
+    });
+    const publish = (activities: ProjectActivityEntry[]) => act(() => client.emitScenarioEvent({
+      type: 'snapshot', snapshot: { ...previewSnapshot, projectMap: { files: [], activities } },
+    }));
+    render(<App client={client} />);
+    await screen.findByRole('region', { name: 'Work conversation' });
+    const mainDraft = () => screen.getByRole('textbox', { name: 'Instruction to agent' });
+    const consultButton = () => screen.queryByRole('button', { name: 'Discuss with Luca' });
+    await user.type(mainDraft(), 'Review the billing copy.');
+    expect(mainDraft()).toHaveValue('Review the billing copy.');
+    await user.click(screen.getByRole('button', { name: 'Luca' }));
+    const lucaDraft = () => within(screen.getByRole('dialog', { name: 'Luca' })).getByRole('textbox');
+    const fullDraft = 'Also check receipt wording.'.padEnd(MESSAGE_TEXT_MAX_LENGTH_HINT, 'x');
+    fireEvent.change(lucaDraft(), { target: { value: fullDraft } });
+    await user.click(screen.getByRole('button', { name: 'Close Luca' }));
+
+    publish([decision, { ...trial, supersedes: [] }]);
+    expect(consultButton()).toBeNull();
+    publish([decision, { ...trial, evidenceRefs: [] }]);
+    expect(consultButton()).toBeNull();
+    publish([decision, trial, resolved]);
+    expect(consultButton()).toBeNull();
+    publish([decision, trial]);
+    const observation = await screen.findByRole('complementary', { name: 'Project observation from Luca' });
+    expect(observation).toHaveTextContent(trial.title);
+    expect(screen.queryByRole('dialog', { name: 'Luca' })).toBeNull();
+    await user.click(within(observation).getByRole('button', { name: 'Discuss with Luca' }));
+    expect(within(observation).getByRole('status')).toHaveTextContent('Shorten your Luca draft');
+    expect(screen.queryByRole('dialog', { name: 'Luca' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Luca' }));
+    expect(lucaDraft()).toHaveValue(fullDraft);
+    fireEvent.change(lucaDraft(), { target: { value: 'Also check receipt wording.' } });
+    await user.click(screen.getByRole('button', { name: 'Close Luca' }));
+    await user.click(within(observation).getByRole('button', { name: 'Discuss with Luca' }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Luca' });
+    const text = (within(dialog).getByRole('textbox') as HTMLTextAreaElement).value;
+    expect(text).toContain('Also check receipt wording.\n\n');
+    expect(text).toContain(decision.title);
+    expect(text).toContain(trial.title);
+    expect(text).toContain(trial.id);
+    expect(text).toContain('rounding-result.json');
+    expect(mainDraft()).toHaveValue('Review the billing copy.');
+    expect(sendMessage).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole('button', { name: 'SEND' }));
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledWith(
+      expect.anything(), expect.objectContaining({ targetAgentId: 'orquesta-admin', text }),
+    ));
+    await user.click(screen.getByRole('button', { name: 'Close Luca' }));
+    expect(screen.getByRole('textbox', { name: 'Instruction to agent' })).toHaveValue('Review the billing copy.');
+    expect(consultButton()).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'MAP' }));
+    await user.click(within(screen.getByRole('navigation', { name: 'Map layer' })).getByRole('button', { name: 'PROJECT' }));
+    expect(await screen.findByRole('complementary', { name: 'Decisions & trials' })).toHaveTextContent(trial.title);
+    expect(consultButton()).toBeNull();
   });
 
   test('starts in WORK, keeps Luca reachable and separates Settings from language switching', async () => {

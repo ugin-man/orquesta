@@ -1747,6 +1747,23 @@ export class ApplicationStore {
     void this.loadSupportConversation(agentId);
   }
 
+  openSupportWithContext(projectId: string, agentId: string, context: string): 'opened' | 'draft_full' | 'unavailable' {
+    if (projectId !== this.#state.selectedProjectId || projectId !== this.#state.snapshot?.project.id
+      || this.#state.snapshot.project.status === 'offline' || !selectAgentExists(this.#state, agentId)) return 'unavailable';
+    const alreadyOpen = this.#state.supportAgentId === agentId;
+    const key = draftKey(projectId, agentId);
+    const current = alreadyOpen ? this.#state.supportDraft : this.#supportDrafts.get(key) ?? '';
+    const draft = current.includes(context) ? current : [current, context].filter(Boolean).join('\n\n');
+    if (!fitsMessageTextPolicy(draft)) return 'draft_full';
+    if (alreadyOpen) {
+      if (current !== draft) this.setSupportDraft(draft);
+    } else {
+      this.#supportDrafts.set(key, draft);
+      this.openSupport(agentId);
+    }
+    return 'opened';
+  }
+
   closeSupport(): void {
     const projectId = this.#state.selectedProjectId;
     const agentId = this.#state.supportAgentId;
