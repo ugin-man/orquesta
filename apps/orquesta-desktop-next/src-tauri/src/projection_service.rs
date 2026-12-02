@@ -1896,6 +1896,46 @@ impl ProjectionService {
     /// Reads only the durable, exact turn identity needed by Native attachment
     /// recovery. This does not infer terminal state from a latest-turn summary:
     /// project, agent, thread, and turn must all match the same SQLite row.
+    pub(crate) fn dispatch_message_is_projected(
+        &self,
+        project_id: &str,
+        target_agent_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+        source_message_id: &str,
+        text: &str,
+    ) -> AppResult<bool> {
+        let _operation = self.read_operation()?;
+        let connection = self.read_connection(project_id)?;
+        // Same stable identity as projectionMessageId in the sidecar journal.
+        let digest = Sha256::digest(format!(
+            "orquesta.projection.message.v1\0{thread_id}\0{source_message_id}"
+        ));
+        let message_id = format!("projection-message-v1-{}", hex::encode(digest));
+        let existing = connection.query_row(
+            "SELECT role, target_agent_id, thread_id, turn_id, text FROM messages WHERE message_id = ?1",
+            [message_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, String>(4)?)),
+        ).optional().map_err(|error| sqlite_error("read saved dispatch message", error))?;
+        match existing {
+            None => Ok(false),
+            Some((role, agent, thread, turn, body))
+                if role == "user"
+                    && agent.as_deref() == Some(target_agent_id)
+                    && thread == thread_id
+                    && turn.as_deref() == Some(turn_id)
+                    && body == text =>
+            {
+                Ok(true)
+            }
+            Some(_) => Err(projection_error(
+                "projection_message_conflict",
+                "Saved dispatch identity has different visible content or turn ownership",
+            )),
+        }
+    }
+
     pub(crate) fn terminal_turn_state(
         &self,
         project_id: &str,
@@ -7985,6 +8025,52 @@ mod tests {
                 .code,
             "projection_message_conflict"
         );
+    }
+
+    #[test]
+    fn saved_dispatch_replay_recognizes_only_its_exact_projected_user_message() {
+        let fixture = Fixture::new();
+        let mut user = event(1, Some("user"), Some("original input".into()));
+        let id = Sha256::digest(b"orquesta.projection.message.v1\0thread-a\0message-a");
+        user.payload["message"]["messageId"] =
+            serde_json::json!(format!("projection-message-v1-{}", hex::encode(id)));
+        fixture
+            .service
+            .ingest_domain_events("project-a", &batch(vec![user]))
+            .unwrap();
+        assert!(fixture
+            .service
+            .dispatch_message_is_projected(
+                "project-a",
+                "orchestrator",
+                "thread-a",
+                "turn-a",
+                "message-a",
+                "original input",
+            )
+            .unwrap());
+        assert!(!fixture
+            .service
+            .dispatch_message_is_projected(
+                "project-a",
+                "orchestrator",
+                "thread-a",
+                "turn-a",
+                "other-message",
+                "original input",
+            )
+            .unwrap());
+        assert!(fixture
+            .service
+            .dispatch_message_is_projected(
+                "project-a",
+                "orchestrator",
+                "thread-a",
+                "other-turn",
+                "message-a",
+                "original input",
+            )
+            .is_err());
     }
 
     #[test]

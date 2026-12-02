@@ -780,16 +780,11 @@ pub(crate) async fn reconcile_attachment_terminal_from_projection_under_dispatch
 ) -> AppResult<Vec<String>> {
     let records = {
         let recovery = recovery_store.lock().await;
-        project_id
-            .and_then(|project_id| recovery.current_private_for_project(project_id))
-            .map(|record| vec![record])
-            .unwrap_or_else(|| {
-                if project_id.is_some() {
-                    Vec::new()
-                } else {
-                    recovery.all_private()
-                }
-            })
+        recovery
+            .all_private()
+            .into_iter()
+            .filter(|record| project_id.is_none_or(|id| record.project_id == id))
+            .collect::<Vec<_>>()
     };
     let mut cleared_message_ids = Vec::new();
     for expected in records {
@@ -812,6 +807,44 @@ pub(crate) async fn reconcile_attachment_terminal_from_projection_under_dispatch
         cleared_message_ids.push(current.message_id);
     }
     Ok(cleared_message_ids)
+}
+
+async fn wait_for_rpc_reply<F: std::future::Future<Output = bool>>(
+    mut receiver: oneshot::Receiver<AppResult<Value>>,
+    interval: Duration,
+    mut still_waiting: impl FnMut() -> F,
+) -> Option<AppResult<Value>> {
+    loop {
+        match tokio::time::timeout(interval, &mut receiver).await {
+            Ok(Ok(result)) => return Some(result),
+            Ok(Err(_)) => {
+                return Some(Err(AppError::new(
+                    "runtime_request_cancelled",
+                    "Runtime request channel closed",
+                )
+                .outcome_unknown(true)))
+            }
+            Err(_) => {
+                if !still_waiting().await {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_dispatch_retains_its_original_receiver_across_a_communication_deadline() {
+    let (sender, receiver) = oneshot::channel();
+    let mut sender = Some(sender);
+    let expected = serde_json::json!({ "threadId": "successor", "turnId": "turn-once" });
+    let result = wait_for_rpc_reply(receiver, Duration::from_millis(1), || {
+        sender.take().unwrap().send(Ok(expected.clone())).unwrap();
+        std::future::ready(true)
+    })
+    .await;
+    assert_eq!(result.unwrap().unwrap(), expected);
 }
 
 impl SidecarSupervisor {
@@ -1533,8 +1566,74 @@ impl SidecarSupervisor {
     }
 
     pub async fn call(&self, method: &str, params: Value, timeout_ms: u64) -> AppResult<Value> {
+        self.call_inner(method, params, timeout_ms, None).await
+    }
+
+    pub(crate) async fn call_dispatch(&self, params: Value, generation: &str) -> AppResult<Value> {
+        self.call_inner("runtime.send", params, 180_000, Some(generation))
+            .await
+    }
+
+    pub(crate) async fn call_dispatch_ledger(
+        &self,
+        params: Value,
+        generation: &str,
+    ) -> AppResult<Value> {
+        self.call_inner(
+            "runtime.dispatch.reconcile",
+            params,
+            180_000,
+            Some(generation),
+        )
+        .await
+    }
+
+    pub(crate) async fn saved_dispatch_is_projected(
+        &self,
+        record: &DispatchRecoveryRecord,
+        result: &Value,
+        text: &str,
+    ) -> AppResult<bool> {
+        let receipt = dispatch_receipt_from_runtime_result(result)?;
+        let thread = receipt.thread_id.unwrap_or_default();
+        let turn = receipt.turn_id.unwrap_or_default();
+        let projection = self.inner.projection.clone();
+        let record = record.clone();
+        let text = text.to_owned();
+        tauri::async_runtime::spawn_blocking(move || {
+            projection.dispatch_message_is_projected(
+                &record.project_id,
+                &record.target_agent_id,
+                &thread,
+                &turn,
+                &record.message_id,
+                &text,
+            )
+        })
+        .await
+        .map_err(|error| AppError::new("projection_operation_join_failed", error.to_string()))?
+    }
+
+    async fn call_inner(
+        &self,
+        method: &str,
+        params: Value,
+        timeout_ms: u64,
+        dispatch_generation: Option<&str>,
+    ) -> AppResult<Value> {
         let (process, generation) = {
             let state = self.inner.state.lock().await;
+            if let Some(expected) = dispatch_generation {
+                if state.phase != RuntimePhase::Ready
+                    || state.runtime_generation.as_deref() != Some(expected)
+                {
+                    return Err(AppError::new(
+                        "runtime_dispatch_generation_changed",
+                        "The saved dispatch is waiting for the active runtime",
+                    )
+                    .outcome_unknown(true));
+                }
+            }
             if state.phase != RuntimePhase::Ready {
                 return Err(
                     AppError::new("runtime_not_ready", "Runtime is not ready").retryable(true)
@@ -1582,22 +1681,31 @@ impl SidecarSupervisor {
                 .outcome_unknown(true)
                 .with_details(serde_json::json!({ "runtimeGeneration": generation })));
         }
-        match tokio::time::timeout(Duration::from_millis(timeout_ms.min(600_000)), receiver).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(AppError::new(
-                "runtime_request_cancelled",
-                "Runtime request channel closed",
-            )
-            .outcome_unknown(true)),
-            Err(_) => {
-                self.inner.pending.lock().await.remove(&id);
-                Err(
-                    AppError::new("runtime_request_timeout", "Runtime request timed out")
-                        .outcome_unknown(true)
-                        .with_details(serde_json::json!({ "runtimeGeneration": generation })),
-                )
-            }
+        let reply = wait_for_rpc_reply(
+            receiver,
+            Duration::from_millis(timeout_ms.min(600_000)),
+            || async {
+                // Keep the original request in flight across transport deadlines.
+                // Other methods return a timeout, and a stop or replacement wakes
+                // the exact dispatch without granting authority to send it again.
+                if method != "runtime.send" || dispatch_generation.is_none() {
+                    return false;
+                }
+                let state = self.inner.state.lock().await;
+                state.phase == RuntimePhase::Ready
+                    && state.runtime_generation.as_deref() == Some(generation.as_str())
+            },
+        )
+        .await;
+        if let Some(reply) = reply {
+            return reply;
         }
+        self.inner.pending.lock().await.remove(&id);
+        Err(
+            AppError::new("runtime_request_timeout", "Runtime request timed out")
+                .outcome_unknown(true)
+                .with_details(serde_json::json!({ "runtimeGeneration": generation })),
+        )
     }
 
     async fn ingest_projection_events(
@@ -1701,6 +1809,22 @@ impl SidecarSupervisor {
                 },
             )
             .map_err(|error| AppError::new("projection_event_emit_failed", error.to_string()))
+    }
+
+    pub(crate) async fn notify_saved_dispatch_cleared(
+        &self,
+        project_id: &str,
+        generation: &str,
+        message_id: String,
+    ) {
+        if let Ok(binding) = self
+            .capture_projection_authority(Some(generation), project_id)
+            .await
+        {
+            let _ = self
+                .emit_dispatch_recovery_cleared(&binding, message_id)
+                .await;
+        }
     }
 
     async fn emit_dispatch_recovery_cleared(
@@ -2503,11 +2627,7 @@ mod dispatch_settlement_tests {
             .expect("reconcile exact durable terminal"),
             vec!["message-terminal-race"]
         );
-        assert!(recovery
-            .lock()
-            .await
-            .current_private_for_project("project-a")
-            .is_none());
+        assert!(recovery.lock().await.current_private_for_project("project-a").is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2619,7 +2739,11 @@ mod dispatch_settlement_tests {
             .expect("an already absent payload can complete cleanup idempotently"),
             vec!["message-terminal-race"]
         );
-        assert!(recovery.lock().await.current_private_for_project("project-a").is_none());
+        assert!(recovery
+            .lock()
+            .await
+            .current_private_for_project("project-a")
+            .is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 }

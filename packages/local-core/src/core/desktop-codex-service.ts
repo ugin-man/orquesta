@@ -552,13 +552,15 @@ export async function dispatchActionFingerprintForSend(input: DesktopRuntimeSend
 
 export class DispatchTerminalError extends Error {
   readonly code: string;
-  readonly details: { terminalOutcome: 'failed'; messageId: string; actionFingerprint: string };
+  readonly details: { terminalOutcome: 'failed'; messageId: string; actionFingerprint: string; deliveryNotStarted?: true };
 
-  constructor(code: string, message: string, messageId: string, actionFingerprint: string) {
+  constructor(code: string, message: string, messageId: string, actionFingerprint: string, deliveryNotStarted = false) {
     super(message);
     this.name = 'DispatchTerminalError';
     this.code = code;
-    this.details = { terminalOutcome: 'failed', messageId, actionFingerprint };
+    this.details = { terminalOutcome: 'failed', messageId, actionFingerprint,
+      ...(deliveryNotStarted ? { deliveryNotStarted: true as const } : {})
+    };
   }
 }
 
@@ -1145,6 +1147,9 @@ export class DesktopCodexService {
     modelEvidence: RuntimeModelEvidence;
     attachmentToolState: 'supported' | 'unsupported';
   }> {
+    if (this.continuity && this.stopping.signal.aborted) {
+      throw new DispatchOutcomeUnknownError(new Error('The runtime stopped before dispatch was admitted'));
+    }
     if (this.shutdownRequested) throw new Error('Codex runtime is shutting down');
     input = { ...input, ...selectedSendAccess(input) };
     if (([P3_ASSISTANT_ID, P3_COORDINATOR_ID].includes(input.targetAgentId) || isP3Specialist(input.targetAgentId)) && typeof input.prepareConversation !== 'function') {
@@ -1157,6 +1162,9 @@ export class DesktopCodexService {
       messageId,
       selectedContextIds
     });
+    if (this.continuity && this.stopping.signal.aborted) {
+      throw new DispatchOutcomeUnknownError(new Error('The runtime stopped before dispatch was admitted'));
+    }
     if (this.shutdownRequested) throw new Error('Codex runtime is shutting down');
     if (input.actionFingerprint && input.actionFingerprint !== computedFingerprint) {
       throw new Error('message_action_fingerprint_mismatch');
@@ -1179,13 +1187,17 @@ export class DesktopCodexService {
       }
       return current.promise;
     }
-    const send = (timeout?: AbortSignal) => this.performSendMessage(normalized, timeout);
-    const promise = this.continuity ? this.continuity.serialize(normalized, send) : send();
+    const send = () => this.performSendMessage(normalized);
+    const dispatch = this.continuity ? this.continuity.serialize(normalized, send) : send();
+    const promise = dispatch.catch(error => {
+      if (error instanceof DispatchOutcomeUnknownError) this.dispatchByMessage.delete(dispatchKey);
+      throw error;
+    });
     this.trackActiveOperation(promise);
     this.dispatchByMessage.set(dispatchKey, { actionFingerprint: computedFingerprint, promise });
     while (this.dispatchByMessage.size > DISPATCH_CACHE_LIMIT) {
-      const oldest = this.dispatchByMessage.keys().next().value as string | undefined;
-      if (!oldest || oldest === dispatchKey) break;
+      const oldest = [...this.dispatchByMessage].find(([, attempt]) => !this.activeOperations.has(attempt.promise))?.[0];
+      if (!oldest) break;
       this.dispatchByMessage.delete(oldest);
     }
     return promise;
@@ -1204,7 +1216,7 @@ export class DesktopCodexService {
     messageId: string;
     actionFingerprint: string;
     selectedContextIds: string[];
-  }, continuityTimeout?: AbortSignal): Promise<{
+  }): Promise<{
     threadId: string;
     turnId: string;
     modelEvidence: RuntimeModelEvidence;
@@ -1256,10 +1268,16 @@ export class DesktopCodexService {
           input.actionFingerprint
         );
       }
+      if (prior.state === 'turn_starting' && this.continuity) {
+        this.deliveryByCorrelation.delete(input.correlationId);
+        const receipt = await this.recoverStartingDispatch(input.rootPath, prior);
+        if (receipt) return { ...receipt, attachmentToolState: input.attachmentToolState ?? 'unsupported' };
+        throw new DispatchOutcomeUnknownError(new Error('The provider has no exact durable receipt for this dispatch'));
+      }
       if (prior.schema_version === 3 && prior.state === 'thread_ready' && prior.thread_id) {
         recoverableThreadId = prior.thread_id;
         delivery.threadId = prior.thread_id;
-      } else {
+      } else if (!(this.continuity && prior.schema_version === 3 && prior.state === 'queued')) {
         this.deliveryByCorrelation.delete(input.correlationId);
         throw new DispatchOutcomeUnknownError(
           new Error(`A prior ${prior.state} dispatch has no durable terminal acknowledgment; automatic retry is blocked`)
@@ -1283,14 +1301,15 @@ export class DesktopCodexService {
       this.deliveryByCorrelation.delete(input.correlationId);
       throw error;
     }
-    if (this.shutdownRequested) {
-      if (deliveryClaimed) await this.recordDelivery(delivery, 'failed', 'runtime_shutting_down');
+    if (this.shutdownRequested || this.stopping.signal.aborted) {
       this.deliveryByCorrelation.delete(input.correlationId);
+      if (this.continuity) {
+        throw new DispatchOutcomeUnknownError(new Error('The runtime stopped before dispatch was admitted'));
+      }
+      if (deliveryClaimed) await this.recordDelivery(delivery, 'failed', 'runtime_shutting_down');
       throw new DispatchTerminalError(
-        'runtime_shutting_down',
-        'The runtime began shutting down before dispatch was admitted.',
-        input.messageId,
-        input.actionFingerprint
+        'runtime_shutting_down', 'The runtime began shutting down before dispatch was admitted.',
+        input.messageId, input.actionFingerprint
       );
     }
     try {
@@ -1299,7 +1318,6 @@ export class DesktopCodexService {
         threadId: recoverableThreadId ?? input.threadId,
         routeBoundSession: input.threadId !== null,
         pinnedThread: recoverableThreadId !== null,
-        continuityTimeout,
         claimDelivery,
         onThreadReady: async (threadId) => {
           delivery.threadId = threadId;
@@ -1373,13 +1391,20 @@ export class DesktopCodexService {
       throw new Error('message_action_fingerprint_invalid');
     }
     if (!this.messageLedger?.read) throw new Error('dispatch_reconciliation_unavailable');
+    const dispatchKey = `${path.resolve(input.rootPath)}\u0000${input.messageId}`;
+    const active = this.dispatchByMessage.get(dispatchKey);
+    if (active && this.activeOperations.has(active.promise)) {
+      if (active.actionFingerprint !== input.actionFingerprint) throw new Error('message_action_fingerprint_mismatch');
+      throw new DispatchOutcomeUnknownError(new Error('The exact dispatch is still in progress'));
+    }
     const record = await this.messageLedger.read({ rootPath: input.rootPath, messageId: input.messageId });
     if (!record) {
       throw new DispatchTerminalError(
         'dispatch_not_recorded',
         'The dispatch never entered the Core delivery ledger.',
         input.messageId,
-        input.actionFingerprint
+        input.actionFingerprint,
+        true
       );
     }
     if (record.action_fingerprint !== input.actionFingerprint || record.project_id !== input.projectId) {
@@ -1390,7 +1415,8 @@ export class DesktopCodexService {
         'dispatch_not_started',
         'The delivery ledger proves that the Provider turn was never started.',
         input.messageId,
-        input.actionFingerprint
+        input.actionFingerprint,
+        true
       );
     }
     if (['dispatch_accepted', 'turn_started', 'completed'].includes(record.state)
@@ -1409,12 +1435,53 @@ export class DesktopCodexService {
         input.actionFingerprint
       );
     }
-    throw new Error('dispatch_outcome_unknown');
+    if (record.state === 'turn_starting' && this.continuity) {
+      const receipt = await this.recoverStartingDispatch(input.rootPath, record);
+      if (receipt) return receipt;
+    }
+    throw new DispatchOutcomeUnknownError(new Error('The provider has no exact durable receipt for this dispatch'));
+  }
+
+  private async recoverStartingDispatch(rootPath: string, delivery: MessageDeliveryRecord) {
+    const threadId = delivery.thread_id;
+    if (!threadId) return null;
+    try {
+      const adapter = await this.adapter();
+      if (!adapter.listThreadTurns) return null;
+      const header = requireSuccessfulResult(await adapter.readThread({
+        correlationId: delivery.correlation_id, threadId, includeTurns: false
+      }), 'readThread');
+      const thread = record(header.thread);
+      const cwd = nonEmptyString(thread?.cwd);
+      if (thread?.id !== threadId || !cwd || comparableAbsolutePath(rootPath) !== comparableAbsolutePath(cwd)) return null;
+      const seenCursors = new Set<string>();
+      let cursor: string | null = null;
+      do {
+        const page = requireSuccessfulResult(await adapter.listThreadTurns({
+          correlationId: delivery.correlation_id, threadId, cursor, limit: 32, sortDirection: 'desc', itemsView: 'summary'
+        }), 'listThreadTurns');
+        for (const turn of requireCompleteThreadTurns(page.turns, 32)) {
+          const items = turn.items as UnknownRecord[];
+          if (!items.some(item => item.type === 'userMessage' && item.clientId === delivery.message_id)) continue;
+          const turnId = String(turn.id);
+          await this.recordDelivery({ rootPath, projectId: delivery.project_id, targetAgentId: delivery.target_agent_id,
+            messageId: delivery.message_id, actionFingerprint: delivery.action_fingerprint,
+            correlationId: delivery.correlation_id, threadId, turnId }, 'dispatch_accepted');
+          return { threadId, turnId, modelEvidence: this.evidence(threadId) };
+        }
+        cursor = nullableString(page.next_cursor);
+        if (cursor && seenCursors.has(cursor)) return null;
+        if (cursor) seenCursors.add(cursor);
+      } while (cursor);
+    } catch {
+      // Provider read failures never authorize re-dispatch of a turn_starting record.
+    }
+    return null;
   }
 
   private async routePersistentSession(
     adapter: CanonicalCodexAdapter,
-    input: DesktopRuntimeSendInput & { threadId: string; pinnedThread: boolean; continuityTimeout?: AbortSignal },
+    input: DesktopRuntimeSendInput & { threadId: string; pinnedThread: boolean },
     params: UnknownRecord,
     threadTools: UnknownRecord[]
   ) {
@@ -1492,14 +1559,13 @@ export class DesktopCodexService {
         await adapter.unsubscribeThread?.({ correlationId, threadId }).catch(() => undefined);
         this.continuityThreads.delete(threadId);
       }
-    }, AbortSignal.any([this.stopping.signal, ...(input.continuityTimeout ? [input.continuityTimeout] : [])]));
+    }, this.stopping.signal);
   }
 
   private async dispatchMessage(input: DesktopRuntimeSendInput & {
     onTurnStarting?: (threadId: string) => Promise<void> | void;
     routeBoundSession: boolean;
     pinnedThread: boolean;
-    continuityTimeout?: AbortSignal;
     claimDelivery: () => Promise<void>;
   }): Promise<{
     threadId: string;
@@ -1542,8 +1608,9 @@ export class DesktopCodexService {
         const owner = await this.routePersistentSession(adapter, { ...input, threadId: input.threadId }, params, threadTools);
         input = { ...input, ...owner };
       } catch (error) {
-        throw new DispatchTerminalError('session_continuity_unavailable',
-          error instanceof Error ? error.message : String(error), input.messageId!, input.actionFingerprint!);
+        // The user's turn has not crossed the provider boundary. Preserve
+        // the original outbox while the handoff is still recoverable.
+        throw new DispatchOutcomeUnknownError(error);
       }
       if (input.attachments.some(attachment => attachment.kind === 'text') && input.attachmentToolState !== 'supported') {
         throw new DispatchTerminalError('SESSION_BINDING_ATTACHMENT_TOOL_UNSUPPORTED',

@@ -15,8 +15,8 @@ use crate::attachments::{
     AttachmentDescriptor, AttachmentImportFile, AttachmentPublicRef, AttachmentStore,
 };
 use crate::dispatch_recovery::{
-    DispatchFingerprintInput, DispatchPhase, DispatchPreparation, DispatchRecoveryStatus,
-    DispatchRecoveryStore,
+    DispatchFingerprintInput, DispatchPhase, DispatchPreparation, DispatchRecoveryRecord,
+    DispatchRecoveryStatus, DispatchRecoveryStore, DispatchResumeInput,
 };
 use crate::error::{AppError, AppResult};
 use crate::instance_lock::InstanceLock;
@@ -461,6 +461,7 @@ pub struct NativeState {
     pub runtime_operation_lock: Arc<RwLock<()>>,
     runtime_mutation_lock: Arc<Mutex<()>>,
     dispatch_state_lock: Arc<Mutex<()>>,
+    dispatch_worker_lock: Arc<Mutex<()>>,
     attachment_selection_lock: Arc<Mutex<()>>,
     project_creation_lock: Arc<Mutex<()>>,
     project_folder_selection: Arc<Mutex<Option<PendingProjectFolderSelection>>>,
@@ -685,6 +686,7 @@ impl NativeState {
             runtime_operation_lock: Arc::new(RwLock::new(())),
             runtime_mutation_lock: Arc::new(Mutex::new(())),
             dispatch_state_lock,
+            dispatch_worker_lock: Arc::new(Mutex::new(())),
             attachment_selection_lock: Arc::new(Mutex::new(())),
             project_creation_lock: Arc::new(Mutex::new(())),
             project_folder_selection: Arc::new(Mutex::new(None)),
@@ -3554,7 +3556,17 @@ async fn runtime_send_impl(
         crate::protocol::GENERATED_MESSAGE_TEXT_MAX_UTF8_BYTES,
     )?;
     let operation = state.runtime_operation_lock.clone().read_owned().await;
-    let mutation = state.runtime_mutation_lock.clone().lock_owned().await;
+    let worker = state
+        .dispatch_worker_lock
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| {
+            AppError::new(
+                "runtime_dispatch_pending",
+                "The saved dispatch is still in progress",
+            )
+            .retryable(true)
+        })?;
     let dispatch_guard = state.dispatch_state_lock.clone().lock_owned().await;
     let session_input = SessionInput {
         renderer_session_id: input.renderer_session_id.clone(),
@@ -3577,11 +3589,17 @@ async fn runtime_send_impl(
     let containment = state.runtime.containment_evidence().await?; // pre-prepare await: cancellation cannot strand Prepared
     let project = state.registry.lock().await.verify(&input.project_id)?;
     let mut attachments = state.attachments.lock().await;
-    let existing_recovery = state
-        .dispatch_recovery
-        .lock()
-        .await
-        .current_private_for_project(&input.project_id);
+    let existing_recovery = {
+        let recovery = state.dispatch_recovery.lock().await;
+        recovery
+            .current_private_for_message(&input.message_id)
+            .filter(|record| record.project_id == input.project_id)
+            .or_else(|| {
+                recovery
+                    .current_private_for_project(&input.project_id)
+                    .filter(|record| record.phase != DispatchPhase::Accepted)
+            })
+    };
     let handles_for_dispatch = attachments
         .resolve_public_dispatch_handles(&input.attachment_refs, existing_recovery.as_ref())?;
     let content_hashes = attachments.content_hashes(&handles_for_dispatch)?;
@@ -3599,10 +3617,14 @@ async fn runtime_send_impl(
         service_tier: input.additional_params.service_tier.clone(),
     };
     let mut recovery = state.dispatch_recovery.lock().await;
-    let preparation = recovery.prepare(
+    let preparation = recovery.prepare_resumable(
         &input.message_id,
         &input.project_id,
-        &fingerprint,
+        DispatchResumeInput {
+            fingerprint: fingerprint.clone(),
+            thread_id: input.thread_id.clone(),
+            thread_title: input.thread_title.clone(),
+        },
         handles_for_dispatch.clone(),
     )?;
     if let DispatchPreparation::AlreadyAccepted(record) = &preparation {
@@ -3714,35 +3736,43 @@ async fn runtime_send_impl(
             return Err(dispatch_error_with_status(preflight, None));
         }
     };
-    let params = serde_json::json!({
-        "projectId": input.runtime_project_id,
-        "rootPath": project.root_path,
-        "messageId": record.message_id,
-        "actionFingerprint": record.action_fingerprint,
-        "threadId": input.thread_id,
-        "threadTitle": input.thread_title,
-        "targetAgentId": input.target_agent_id,
-        "text": input.text,
-        "attachments": lease.attachments,
-        "selectedContextIds": input.selected_context_ids,
-        "effort": input.additional_params.effort,
-        "recommendedModel": input.additional_params.recommended_model,
-        "requestedModel": input.additional_params.requested_model,
-        "sandbox": input.additional_params.sandbox,
-        "approvalPolicy": input.additional_params.approval_policy,
-        "serviceTier": input.additional_params.service_tier
+    let saved = record.resume.clone().unwrap_or(DispatchResumeInput {
+        fingerprint,
+        thread_id: input.thread_id,
+        thread_title: input.thread_title,
     });
+    let params = saved_dispatch_params(
+        &record,
+        &saved,
+        &project.root_path,
+        serde_json::json!(lease.attachments),
+    );
     drop(recovery);
     drop(attachments);
     drop(session);
     drop(dispatch_guard);
+    drop(operation);
     let runtime = state.runtime.clone();
     let settlement_record = record.clone();
+    let worker_attachments = state.attachments.clone();
     let (sender, receiver) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let _operation = operation;
-        let _mutation = mutation;
-        let call = runtime.call("runtime.send", params, 180_000).await;
+        let _worker = worker;
+        let call = if was_retry && settlement_record.resume.is_some() {
+            replay_saved_dispatch(
+                &runtime,
+                &worker_attachments,
+                &settlement_record,
+                &saved,
+                &project.root_path,
+                &input.runtime_generation,
+            )
+            .await
+        } else {
+            runtime
+                .call_dispatch(params, &input.runtime_generation)
+                .await
+        };
         let result = runtime
             .settle_dispatch_attempt(
                 &settlement_record,
@@ -3770,6 +3800,108 @@ async fn runtime_send_impl(
             ))
         }
     }
+}
+
+fn saved_dispatch_params(
+    record: &DispatchRecoveryRecord,
+    saved: &DispatchResumeInput,
+    root: &str,
+    attachments: Value,
+) -> Value {
+    let body = &saved.fingerprint;
+    serde_json::json!({
+        "projectId": record.runtime_project_id,
+        "rootPath": root,
+        "messageId": record.message_id,
+        "actionFingerprint": record.action_fingerprint,
+        "threadId": saved.thread_id,
+        "threadTitle": saved.thread_title,
+        "targetAgentId": record.target_agent_id,
+        "text": body.text,
+        "attachments": attachments,
+        "selectedContextIds": body.selected_context_ids,
+        "effort": body.effort,
+        "recommendedModel": body.recommended_model,
+        "requestedModel": body.requested_model,
+        "sandbox": body.sandbox,
+        "approvalPolicy": body.approval_policy,
+        "serviceTier": body.service_tier
+    })
+}
+
+fn saved_dispatch_identity(record: &DispatchRecoveryRecord, root: &str) -> Value {
+    serde_json::json!({
+        "projectId": record.runtime_project_id,
+        "rootPath": root,
+        "messageId": record.message_id,
+        "actionFingerprint": record.action_fingerprint,
+    })
+}
+
+async fn replay_saved_dispatch(
+    runtime: &SidecarSupervisor,
+    attachments: &Mutex<AttachmentStore>,
+    record: &DispatchRecoveryRecord,
+    saved: &DispatchResumeInput,
+    root: &str,
+    generation: &str,
+) -> AppResult<Value> {
+    let ledger = runtime
+        .call_dispatch_ledger(saved_dispatch_identity(record, root), generation)
+        .await;
+    match ledger {
+        Ok(receipt) => {
+            if runtime
+                .saved_dispatch_is_projected(record, &receipt, &saved.fingerprint.text)
+                .await?
+            {
+                return Ok(receipt);
+            }
+            // The accepted ledger entry can repair a missing user projection
+            // through the normal send response without starting another turn.
+        }
+        Err(error) => {
+            let safely_unstarted = error.details.as_ref().is_some_and(|details| {
+                details.get("deliveryNotStarted").and_then(Value::as_bool) == Some(true)
+                    && details.get("messageId").and_then(Value::as_str)
+                        == Some(record.message_id.as_str())
+                    && details.get("actionFingerprint").and_then(Value::as_str)
+                        == Some(record.action_fingerprint.as_str())
+            });
+            if !safely_unstarted {
+                return Err(error);
+            }
+        }
+    }
+    let containment = runtime
+        .containment_evidence()
+        .await
+        .map_err(|e| e.outcome_unknown(true))?;
+    // Keep ownership tied to the same sealed handles and bytes on every replay.
+    let leased = {
+        let mut attachments = attachments.lock().await;
+        if attachments.content_hashes(&record.attachment_handles)?
+            != record.ordered_attachment_sha256
+        {
+            return Err(AppError::new(
+                "dispatch_recovery_attachment_mismatch",
+                "Saved dispatch attachments no longer match their original bytes",
+            )
+            .outcome_unknown(true));
+        }
+        attachments.resolve_for_dispatch(
+            &record.message_id,
+            &record.attachment_handles,
+            Some(record),
+            &containment,
+        )?
+    };
+    runtime
+        .call_dispatch(
+            saved_dispatch_params(record, saved, root, serde_json::json!(leased.attachments)),
+            generation,
+        )
+        .await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4132,6 +4264,7 @@ async fn runtime_call_impl(
         .unwrap_or(policy.default_timeout_ms)
         .min(600_000);
     let method = input.method;
+    let resume_after_bootstrap = method == "project.bootstrap";
     let mut params = input.params;
     inject_selected_project_root(
         &method,
@@ -4182,13 +4315,84 @@ async fn runtime_call_impl(
         );
         let _ = sender.send(result);
     });
-    receiver.await.map_err(|_| {
+    let response = receiver.await.map_err(|_| {
         AppError::new(
             "runtime_call_result_lost",
             "Native runtime call task ended without a result",
         )
         .outcome_unknown(policy.mutation_kind != MutationKind::ReadOnly)
-    })?
+    })??;
+    if resume_after_bootstrap && response.get("status").and_then(Value::as_str) == Some("ready") {
+        schedule_saved_dispatch(&state, &input.project_id, &input.runtime_generation).await?;
+    }
+    Ok(response)
+}
+
+async fn schedule_saved_dispatch(
+    state: &NativeState,
+    project_id: &str,
+    generation: &str,
+) -> AppResult<()> {
+    let project = state.registry.lock().await.verify(project_id)?;
+    let worker_lock = state.dispatch_worker_lock.clone();
+    let runtime = state.runtime.clone();
+    let attachments = state.attachments.clone();
+    let recovery = state.dispatch_recovery.clone();
+    let generation = generation.to_owned();
+    tokio::spawn(async move {
+        let _worker = worker_lock.lock_owned().await;
+        let status = runtime.status().await;
+        if status.phase != RuntimePhase::Ready
+            || status.runtime_generation.as_deref() != Some(generation.as_str())
+            || status.active_project_id.as_deref() != Some(project.project_id.as_str())
+        {
+            return;
+        }
+        let Some(record) = recovery
+            .lock()
+            .await
+            .current_private_for_project(&project.project_id)
+        else {
+            return;
+        };
+        if record.resume.is_none()
+            && !(record.phase == DispatchPhase::OutcomeUnknown && record.receipt.is_some())
+        {
+            return;
+        }
+        let result = if let Some(saved) = record.resume.as_ref() {
+            replay_saved_dispatch(
+                &runtime,
+                &attachments,
+                &record,
+                saved,
+                &project.root_path,
+                &generation,
+            )
+            .await
+        } else {
+            runtime
+                .call_dispatch_ledger(
+                    saved_dispatch_identity(&record, &project.root_path),
+                    &generation,
+                )
+                .await
+        };
+        let _ = runtime
+            .settle_dispatch_attempt(&record, result, DispatchAttemptKind::Reconcile)
+            .await;
+        if recovery
+            .lock()
+            .await
+            .status_for_message(&record.message_id)
+            .is_none()
+        {
+            runtime
+                .notify_saved_dispatch_cleared(&record.project_id, &generation, record.message_id)
+                .await;
+        }
+    });
+    Ok(())
 }
 
 fn combine_runtime_call_result(
@@ -4282,7 +4486,17 @@ async fn dispatch_recovery_reconcile_impl(
     input: DispatchReconcileInput,
 ) -> AppResult<RuntimeSendResult> {
     let operation = state.runtime_operation_lock.clone().read_owned().await;
-    let mutation = state.runtime_mutation_lock.clone().lock_owned().await;
+    let worker = state
+        .dispatch_worker_lock
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| {
+            AppError::new(
+                "runtime_dispatch_pending",
+                "The saved dispatch is still in progress",
+            )
+            .retryable(true)
+        })?;
     let dispatch_guard = state.dispatch_state_lock.clone().lock_owned().await;
     let session_input = SessionInput {
         renderer_session_id: input.renderer_session_id.clone(),
@@ -4373,15 +4587,27 @@ async fn dispatch_recovery_reconcile_impl(
     });
     drop(session);
     drop(dispatch_guard);
+    drop(operation);
     let runtime = state.runtime.clone();
+    let attachments = state.attachments.clone();
+    let generation = runtime_generation.to_owned();
     let settlement_record = record.clone();
     let (sender, receiver) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let _operation = operation;
-        let _mutation = mutation;
-        let call = runtime
-            .call("runtime.dispatch.reconcile", params, 180_000)
-            .await;
+        let _worker = worker;
+        let call = if let Some(saved) = &settlement_record.resume {
+            replay_saved_dispatch(
+                &runtime,
+                &attachments,
+                &settlement_record,
+                saved,
+                &project.root_path,
+                &generation,
+            )
+            .await
+        } else {
+            runtime.call_dispatch_ledger(params, &generation).await
+        };
         let result = runtime
             .settle_dispatch_attempt(&settlement_record, call, DispatchAttemptKind::Reconcile)
             .await
