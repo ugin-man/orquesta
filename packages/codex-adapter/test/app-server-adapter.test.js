@@ -623,6 +623,7 @@ test("discovers installed plugins and requires callable connections for external
   const entries = [
     { name: "local", installed: true, enabled: true },
     { name: "connected", installed: true, enabled: true },
+    { name: "project-disabled", installed: true, enabled: true },
     { name: "disconnected", installed: true, enabled: true },
     { name: "mcp", installed: true, enabled: true },
     { name: "public", installed: false, enabled: true },
@@ -637,13 +638,17 @@ test("discovers installed plugins and requires callable connections for external
       const name = message.params.pluginName;
       process.send({ id: message.id, result: { plugin: {
         summary: entries.find(plugin => plugin.name === name),
-        apps: ["connected", "disconnected"].includes(name) ? [{ id: name }] : [],
+        apps: ["connected", "disconnected", "project-disabled"].includes(name) ? [{ id: name }] : [],
         mcpServers: name === "mcp" ? ["external-server"] : [],
       } } });
+    }
+    if (message.method === "config/read") {
+      process.send({ id: message.id, result: { config: { apps: { "project-disabled": { enabled: false } } }, origins: {} } });
     }
     if (message.method === "app/installed") {
       process.send({ id: message.id, result: { apps: [
         { id: "connected", enabled: true, callable: true },
+        { id: "project-disabled", enabled: true, callable: true },
         { id: "disconnected", enabled: true, callable: false },
       ] } });
     }
@@ -659,7 +664,7 @@ test("discovers installed plugins and requires callable connections for external
     { threadId: "thread-calendar", forceRefresh: true },
   ]);
   assert.deepEqual(process.clientMessages.filter(message => message.method === "plugin/read").map(message => message.params.pluginName), [
-    "local", "connected", "disconnected", "mcp",
+    "local", "connected", "project-disabled", "disconnected", "mcp",
   ]);
   await adapter.shutdown({ correlationId: "plugin-catalog-shutdown" });
 });
@@ -907,14 +912,18 @@ test("normalizes item and completion events only onto their matching correlation
   );
 });
 
-test("sends exact steer and interrupt methods with caller-provided IDs", async () => {
+test("sends exact steer and interrupt methods with caller-provided IDs and context", async () => {
   const { adapter, process } = createHarness();
   await adapter.createThread({ correlationId: "corr-thread", params: {} });
+  const additionalContext = {
+    orquesta_composer_selection: { kind: "untrusted", value: "Selected plugin identity" }
+  };
   const steer = await adapter.steerTurn({
     correlationId: "corr-steer",
     threadId: "thread-1",
     turnId: "turn-1",
-    input: [{ type: "text", text: "change" }]
+    input: [{ type: "text", text: "change" }],
+    additionalContext
   });
   const interrupt = await adapter.interruptTurn({
     correlationId: "corr-interrupt",
@@ -929,7 +938,8 @@ test("sends exact steer and interrupt methods with caller-provided IDs", async (
   assert.deepEqual(steerMessage.params, {
     expectedTurnId: "turn-1",
     input: [{ type: "text", text: "change" }],
-    threadId: "thread-1"
+    threadId: "thread-1",
+    additionalContext
   });
   assert.deepEqual(interruptMessage.params, { threadId: "thread-1", turnId: "turn-1" });
 });

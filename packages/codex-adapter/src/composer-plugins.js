@@ -19,6 +19,7 @@ async function readComposerPlugins(request, { cwd, matchesPlugin, threadId }) {
 
   // Read the dependency metadata only for installed, enabled entries. Pull the
   // connector runtime snapshot once, and only if a plugin declares an app.
+  let appConfig;
   let installedApps;
   async function readDetail({ market, plugin }) {
     const source = market.path
@@ -32,12 +33,19 @@ async function readComposerPlugins(request, { cwd, matchesPlugin, threadId }) {
     // plugin-provided MCP servers to probe them.
     if (detail.mcpServers.length) return null;
     if (detail.apps.length) {
+      // A threadless connector snapshot uses the App Server's own cwd.
+      // Also enforce explicit app disables in the selected project's config.
+      appConfig ??= request("config/read", { includeLayers: false, cwd }).then(({ config }) => config);
+      const config = await appConfig;
+      if (!config || config.features?.apps === false || detail.apps.some(app =>
+        typeof app?.id !== "string" || (config.apps?.[app.id]?.enabled ?? config.apps?._default?.enabled) === false
+      )) return null;
       installedApps ??= request("app/installed", {
         ...(threadId ? { threadId } : {}), forceRefresh: true,
       }).then(({ apps }) => new Set(apps.filter(app => app?.enabled === true && app.callable === true)
         .map(app => app.id)));
       const callable = await installedApps;
-      if (!detail.apps.every(app => typeof app?.id === "string" && callable.has(app.id))) return null;
+      if (!detail.apps.every(app => callable.has(app.id))) return null;
     }
     const ui = detail.summary.interface ?? plugin.interface;
     return {
