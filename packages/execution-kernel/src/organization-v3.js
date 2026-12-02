@@ -14,6 +14,11 @@ function records(value) {
   return Array.isArray(value) ? value.filter((record) => record !== null && typeof record === "object" && !Array.isArray(record)) : [];
 }
 
+function provisioningWorkAgentCount(agents) {
+  return agents.filter((agent) => agent.lifecycle_state === "provisioning"
+    && !(agent.origin === "foundation" && FOUNDATION_AGENT_IDS.includes(agent.agent_id))).length;
+}
+
 function isOperationalAgent(agent) {
   return Boolean(agent && ["provisioning", "active"].includes(agent.lifecycle_state));
 }
@@ -137,7 +142,7 @@ function validateOrganizationV3Bundle(input) {
   const lines = new Map(lineRecords.map((line) => [line.line_id, line]));
   const teams = new Map(teamRecords.map((team) => [team.team_id, team]));
   const activeMemberships = membershipRecords.filter((membership) => membership.active_to === null);
-  const provisioningCount = agentRecords.filter((agent) => agent.lifecycle_state === "provisioning").length;
+  const provisioningCount = provisioningWorkAgentCount(agentRecords);
   if (Number.isInteger(bundle.organization.policy?.max_concurrent_provisioning)
     && provisioningCount > bundle.organization.policy.max_concurrent_provisioning) {
     recordIssue(issues, "PROVISIONING_CAPACITY_EXCEEDED", "$.agentRegistry.agents", "current provisioning agents exceed organization policy capacity");
@@ -382,5 +387,6 @@ module.exports = {
   assertOrganizationV3Bundle,
   createFoundationOrganizationV3Bundle,
   createOrganizationV3Bundle,
+  provisioningWorkAgentCount,
   validateOrganizationV3Bundle
 };

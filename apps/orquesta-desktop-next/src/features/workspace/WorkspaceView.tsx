@@ -820,7 +820,7 @@ function WorkspaceInactiveState({
         <p>{stopping
           ? (locale === 'ja' ? '終了処理が完了するまで、この画面を閉じずにお待ちください。' : 'Keep this window open until shutdown completes.')
           : starting
-          ? (locale === 'ja' ? '統括者と基本担当を作成しています。入力した内容は消えません。' : 'Creating the orchestrator and foundation agents. Your draft is preserved.')
+          ? (locale === 'ja' ? '相談を始める準備をしています。入力した内容は消えません。' : 'Preparing the project conversation. Your draft is preserved.')
           : preparationFailed
             ? (locale === 'ja' ? '入力内容は保持されています。下のボタンから同じプロジェクトをもう一度準備できます。' : 'Your draft is preserved. Retry preparation for the same project below.')
           : registeredInactive
@@ -832,7 +832,7 @@ function WorkspaceInactiveState({
               : (locale === 'ja' ? '下の入力欄にやりたいことを書き、プロジェクトかフォルダを選んでください。' : 'Write what you want below, then choose a project or folder.')}</p>
         {(starting || stopping) && <div className="project-start-progress" role="status"><i /><span>{stopping
           ? (locale === 'ja' ? '実行中の処理を停止中…' : 'Stopping active work…')
-          : (locale === 'ja' ? '統括者と基盤エージェントを準備中…' : 'Preparing the orchestrator and foundation agents…')}</span></div>}
+          : (locale === 'ja' ? '相談を始める準備中…' : 'Preparing the project conversation…')}</span></div>}
         {preparationFailed && project && <button type="button" className="project-start-retry" onClick={() => void store.selectProject(project.id)}>{locale === 'ja' ? 'もう一度試す' : 'TRY AGAIN'}<ArrowRight aria-hidden="true" /></button>}
         {migrationRequired && <div className="workspace-state-note" role="status"><ShieldCheck aria-hidden="true" /><span>{locale === 'ja' ? 'データ保全済み / 移行待ち' : 'DATA PRESERVED / MIGRATION PENDING'}</span></div>}
       </div>

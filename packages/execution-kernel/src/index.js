@@ -26,7 +26,7 @@ const {
   REQUIRED_SCENARIOS,
   evaluateExecutionKernelCutover,
 } = require("./cutover-evaluator");
-const organizationV3 = require("./organization-v3");
+const { provisioningWorkAgentCount: _provisioningWorkAgentCount, ...organizationV3 } = require("./organization-v3");
 const organizationControllerV3 = require("./organization-controller-v3");
 const exclusiveProcessLockV1 = require("./exclusive-process-lock-v1");
 const organizationStoreV3 = require("./organization-store-v3");

@@ -1,6 +1,7 @@
 "use strict";
 
 const { canonicalHash, validateContract } = require("@orquesta/contracts");
+const { provisioningWorkAgentCount } = require("./organization-v3");
 const { loadDesktopOperation } = require("./desktop-operation-catalog");
 const { createPlacementSagaStore, taskFingerprint } = require("./placement-saga-store-v1");
 const { projectExecutionContext } = require("./project-execution-context");
@@ -367,7 +368,7 @@ function compilePersistentAgentPlacement({
     const agentId = plannedAgentId(template.role_ref.id, identity.hash, index + 1);
     if (!existingById.has(agentId)) newCount += 1;
   }
-  const currentProvisioning = bundle.agentRegistry.agents.filter((agent) => agent.lifecycle_state === "provisioning").length;
+  const currentProvisioning = provisioningWorkAgentCount(bundle.agentRegistry.agents);
   if (currentProvisioning + newCount > bundle.organization.policy.max_concurrent_provisioning) {
     return noWriteResult("blocked", operation, [issue(
       "requested_count",

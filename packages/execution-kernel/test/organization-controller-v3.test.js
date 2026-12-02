@@ -701,11 +701,21 @@ test("bundle policy gates provisioning capacity, placement evidence, and line cr
     placementEvidence: [{ ...placementEvidence("fourth-provisioning", "T-FOURTH"), executable_task_id: "T-UNRELATED" }]
   });
   assert.throws(() => applyOrganizationControllerCommand({ bundle: foundation, command: unrelatedEvidence }), { code: "ORGANIZATION_PLACEMENT_EVIDENCE_CONFLICT" });
+  const provisioning = Array.from({ length: 3 }, (_, index) => ({
+    ...newAgent, agent_id: `work-${index + 1}`, created_from_ref: { kind: "task", id: `T-${index + 1}` }
+  }));
+  const atCapacity = applyOrganizationControllerCommand({
+    bundle: foundation,
+    command: registerPersistentAgentsCommand({
+      expectedRevision: 1, expectedHeadHash: organizationV3HeadHash(foundation), agents: provisioning,
+      placementEvidence: provisioning.map(agent => placementEvidence(agent.agent_id, agent.created_from_ref.id))
+    })
+  });
   const overCapacity = registerPersistentAgentsCommand({
-    expectedRevision: 1, expectedHeadHash: organizationV3HeadHash(foundation), agents: [newAgent],
+    expectedRevision: atCapacity.bundle.organization.revision, expectedHeadHash: atCapacity.head_hash, agents: [newAgent],
     placementEvidence: [placementEvidence("fourth-provisioning", "T-FOURTH")]
   });
-  assert.throws(() => applyOrganizationControllerCommand({ bundle: foundation, command: overCapacity }), { code: "ORGANIZATION_PROVISIONING_CAPACITY" });
+  assert.throws(() => applyOrganizationControllerCommand({ bundle: atCapacity.bundle, command: overCapacity }), { code: "ORGANIZATION_PROVISIONING_CAPACITY" });
 
   const line = {
     line_id: "policy-line", display_name: "Policy", goal: "Test policy.",

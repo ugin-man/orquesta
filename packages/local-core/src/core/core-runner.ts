@@ -9,6 +9,7 @@ import { specialistContexts, readSpecialistProfile } from './luca-specialist-pro
 import { CoordinatorPlanning } from './coordinator-planning';
 import { requestIntake } from './assistant-request-intake';
 import { scanProjectFileInventory, testFileEvidence } from '@orquesta/project-structure/src/project-file-inventory.js';
+import { FOUNDATION_AGENT_IDS } from '@orquesta/contracts';
 import executionKernelModule from '@orquesta/execution-kernel';
 import {
   AttachmentPreDispatchError,
@@ -392,7 +393,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
             await writerLeases.select(selection.rootPath, selection.projectId);
             try {
               const projected = await writerLeases.runSelected(async () => {
-                const result = bootstrapResult(await service.bootstrap());
+                const result = bootstrapResult(await service.bootstrap({ conversationFirst: true }));
                 if (result.status === 'ready' && await assistant.contexts.prepareProject(selection.rootPath, selection.projectId)) {
                   result.no_write = false;
                 }
@@ -497,10 +498,27 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
               request.targetAgentId
             );
           } catch (error) {
-            if (isAssistant && error instanceof SessionBindingResolutionError && error.code === 'SESSION_BINDING_ACTIVE_OWNER_MISSING'
-              && await assistant.contexts.initialized(request.rootPath, request.projectId)) {
+            if (!(error instanceof SessionBindingResolutionError) || error.code !== 'SESSION_BINDING_ACTIVE_OWNER_MISSING') {
+              throw new CoreDispatchFailure(error, true);
+            }
+            if (isAssistant && await assistant.contexts.initialized(request.rootPath, request.projectId)) {
               activeSession = { threadId: null, attachmentToolState: 'supported' as const };
-            } else throw new CoreDispatchFailure(error, true);
+            } else {
+              const foundationAgentId = FOUNDATION_AGENT_IDS.find(id => id === sendRequest.targetAgentId);
+              if (!foundationAgentId) throw new CoreDispatchFailure(error, true);
+              try {
+                const project = await ProjectBootstrapPlacementService.create({
+                  productRoot: resolveDesktopOperationRoot(), projectRoot: request.rootPath, projectId: request.projectId, runtime
+                });
+                const result = await project.bootstrap({ foundationAgentId });
+                if (result.status !== 'ready') throw new Error(String(result.reason ?? result.status));
+                activeSession = await sessionBindings.resolveDispatchSession(request.rootPath, request.projectId, foundationAgentId);
+              } catch (preparationError) {
+                // This prepares an independent Foundation turn. The human's
+                // message has not entered the Core delivery ledger yet.
+                throw new CoreDispatchFailure(preparationError, true);
+              }
+            }
           }
           const runtimeInput = {
             ...request,

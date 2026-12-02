@@ -61,13 +61,11 @@ The dedicated-path split is copy-only and policy-bound. A recognized predecessor
 
 `project-bootstrap.json` is the durable Foundation saga. It binds one project and bootstrap identity to OrganizationStore revision evidence, three Foundation session requests, and activation receipts.
 
-Bootstrap order is fixed by the transaction:
+A fresh P3 bootstrap stages the V3 organization, records `workspace_prepared`, initializes SessionBindingStore and PlacementTaskPort, then records `workspace_ready`. The Assistant context is initialized before Desktop exposes the conversation. The Assistant's first human message creates its session through the ordinary delivery path.
 
-1. initialize or verify V3 organization state;
-2. initialize PlacementTaskPort and SessionBindingStore;
-3. provision and persist accepted bindings for `orchestrator`, `orquesta-admin`, and `user-support`;
-4. activate the Foundation agents;
-5. mark the saga ready.
+The three Foundation roles retain their own request and activation entries. In `workspace_ready`, explicit use of a role starts that role's Foundation handoff. Its accepted binding is persisted before activation. Reopening can settle a local activation from an existing binding. Deferred Foundation roles do not consume the specialist provisioning slots.
+
+Legacy sagas continue through `complete` using their recorded session and activation steps. Reopening a completed legacy saga verifies the original bindings against SessionBindingStore.
 
 A repeated ready bootstrap returns a no-write result when canonical authority remains unchanged. Prepared Foundation transaction recovery and verified Foundation staging cleanup are reported conservatively as writes. Cleanup-only metadata across every store is not yet a uniform public contract. Mixed V2 or unsupported state is not rewritten automatically.
 

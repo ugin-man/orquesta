@@ -406,27 +406,39 @@ describe('rootless project bootstrap cutover', () => {
 });
 
 describe('project message delivery storage activation', () => {
-  test('project bootstrap publishes an automatic assistant before ready, with repeat calls staying no-write', async () => {
-    const root = await runtimeProject();
-    vi.stubEnv('ORQUESTA_NEXT_RUNTIME_DIST', path.join(PRODUCT_ROOT, 'apps/orquesta-desktop-next/runtime-dist'));
+  test('opens a new P3 project, sends its first assistant message and reopens without Foundation turns', async () => {
+    const root = await runtimeProject(), projectId = 'project-1';
+    vi.stubEnv('ORQUESTA_NEXT_RUNTIME_DIST', PRODUCT_ROOT);
     const events: Array<Record<string, unknown>> = [];
     let inbound!: (message: unknown) => void;
+    const sendMessage = vi.fn(async (input: DesktopRuntimeSendInput) => {
+      const threadId = input.threadId ?? `thread-${input.targetAgentId}`;
+      const turnId = input.prepareConversation ? `turn-${input.messageId}` : `turn-${input.targetAgentId}`;
+      if (input.prepareConversation) {
+        const prepared = await input.prepareConversation(await dispatchActionFingerprintForSend(input));
+        expect(prepared.messageSource).toBe('human');
+        await input.onThreadReady?.(threadId);
+        await prepared.applied(threadId, turnId);
+      }
+      return { threadId, turnId };
+    });
     const runtime = {
       subscribe: vi.fn(), subscribeApprovals: vi.fn(), subscribeApprovalExpirations: vi.fn(),
       selectAttachmentAuthority: vi.fn(), clearAttachmentAuthority: vi.fn(), shutdown: vi.fn(),
       listProjectThreads: vi.fn(async () => []),
       migrateMessageDeliveryStorage: vi.fn(migrateLegacyMessageLedger),
-      sendMessage: vi.fn(async ({ targetAgentId }: { targetAgentId: string }) => ({
-        threadId: `thread-${targetAgentId}`, turnId: `turn-${targetAgentId}`,
-      })),
+      sendMessage,
       readTurnStatus: vi.fn(async () => 'completed'),
       listConversation: vi.fn(async ({ targetAgentId }: { targetAgentId: string }) => ({ items: [{
         id: `receipt-${targetAgentId}`, role: 'agent', targetAgentId, authorLabel: targetAgentId,
         text: `<orquesta_foundation_receipt version="1" agent_id="${targetAgentId}" status="accepted" />`,
         createdAt: '2026-09-05T00:00:00.000Z', evidenceLabel: 'test', turnId: `turn-${targetAgentId}`,
       }], nextCursor: null })),
-    } as unknown as DesktopCodexService;
-    runDesktopCore(runtime, { postMessage: event => events.push(event as unknown as Record<string, unknown>), onMessage: listener => { inbound = listener; }, exit: vi.fn() });
+    };
+    const start = () => runDesktopCore(runtime as unknown as DesktopCodexService, {
+      postMessage: event => events.push(event as unknown as Record<string, unknown>),
+      onMessage: listener => { inbound = listener; }, exit: vi.fn(),
+    });
     const request = async (type: string, fields: Record<string, unknown> = {}) => {
       const correlationId = `auto-assistant-${events.length}`;
       inbound({ type, correlationId, ...fields });
@@ -435,19 +447,49 @@ describe('project message delivery storage activation', () => {
       expect(result.type, JSON.stringify(result)).not.toBe('runtime.request.failed');
       return result;
     };
-    try {
-      await request('repository.select', { rootPath: root, projectId: 'project-1', attachmentSealedRoot: path.join(root, 'attachments') });
-      expect((await request('project.bootstrap')).result).toMatchObject({ status: 'ready', no_write: false });
-      const snapshot = (await request('repository.get-snapshot')).snapshot as { agents: Array<{ id: string }> };
-      expect(snapshot.agents.filter(agent => agent.id === 'p3-assistant')).toHaveLength(1);
-      expect((await request('project.bootstrap')).result).toMatchObject({ status: 'ready', no_write: true });
-      // Provider responses are fixtures, but activation, writer lease, stores,
-      // snapshots and Core transport above are real. No assistant LLM turn is needed on entry.
-      expect(runtime.sendMessage).toHaveBeenCalledTimes(3);
-      expect(vi.mocked(runtime.sendMessage).mock.calls.some(([input]) => input.targetAgentId === 'p3-assistant')).toBe(false);
-    } finally {
+    const open = async () => {
+      await request('repository.select', { rootPath: root, projectId, attachmentSealedRoot: path.join(root, 'attachments') });
+      return (await request('project.bootstrap')).result;
+    };
+    const stop = async () => {
+      const count = events.filter(event => event.type === 'core.stopped').length;
       inbound({ type: 'core.shutdown' });
-      await vi.waitFor(() => expect(runtime.shutdown).toHaveBeenCalled());
+      await vi.waitFor(() => expect(events.filter(event => event.type === 'core.stopped')).toHaveLength(count + 1));
+    };
+    const send = (targetAgentId: string, messageId: string, text: string) => request('runtime.send', {
+      rootPath: root, projectId, targetAgentId, threadId: null, messageId, text, attachments: [], selectedContextIds: [],
+      actionFingerprint: 'a'.repeat(64),
+    });
+    start();
+    try {
+      expect(await open()).toMatchObject({ status: 'ready', no_write: false });
+      const snapshot = (await request('repository.get-snapshot')).snapshot as { agents: Array<{ id: string }> };
+      expect(snapshot.agents.map(agent => agent.id)).toEqual(expect.arrayContaining(['p3-assistant', 'orchestrator', 'orquesta-admin', 'user-support']));
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(runtime.readTurnStatus).not.toHaveBeenCalled();
+
+      expect(await send('p3-assistant', 'first-human', '最初の相談です')).toMatchObject({
+        type: 'runtime.dispatch.accepted', threadId: 'thread-p3-assistant', turnId: 'turn-first-human'
+      });
+      expect(sendMessage.mock.calls.map(([input]) => [input.targetAgentId, input.threadId, input.text]))
+        .toEqual([['p3-assistant', null, '最初の相談です']]);
+
+      await stop();
+      start();
+      expect(await open()).toMatchObject({ status: 'ready', no_write: true });
+      expect(sendMessage).toHaveBeenCalledOnce();
+      expect(await send('p3-assistant', 'second-human', '相談の続きです')).toMatchObject({
+        type: 'runtime.dispatch.accepted', threadId: 'thread-p3-assistant', turnId: 'turn-second-human'
+      });
+      expect(sendMessage.mock.calls[1][0].threadId).toBe('thread-p3-assistant');
+
+      expect((await send('orquesta-admin', 'first-luca', '設定を教えてください')).type).toBe('runtime.dispatch.accepted');
+      expect(sendMessage.mock.calls.slice(2).map(([input]) => input.targetAgentId)).toEqual(['orquesta-admin', 'orquesta-admin']);
+      expect(sendMessage.mock.calls[3][0].threadId).toBe('thread-orquesta-admin');
+      expect((await request('project.bootstrap')).result).toMatchObject({ status: 'ready', no_write: true });
+      expect(sendMessage).toHaveBeenCalledTimes(4);
+    } finally {
+      await stop();
     }
   }, 15000);
 

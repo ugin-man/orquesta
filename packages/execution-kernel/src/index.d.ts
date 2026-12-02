@@ -252,7 +252,9 @@ export const BOOTSTRAP_PHASES: readonly [
   "foundation_sessions_provisioning",
   "foundation_sessions_bound",
   "organization_agents_activated",
-  "complete"
+  "complete",
+  "workspace_prepared",
+  "workspace_ready"
 ];
 export const FOUNDATION_BOOTSTRAP_CLASSIFICATIONS: readonly [
   "fresh", "ready", "prepared", "incomplete", "legacy_v2", "mixed_v2", "partial", "unsupported"
@@ -272,6 +274,9 @@ export function runFoundationBootstrapV3(input: {
   organizationStore?: OrganizationV3StoreApi | null;
   sessionPort: FoundationSessionPort;
   sessionAuthorityPolicy: "create_fresh" | "migrate_only" | "require_existing";
+  conversationFirst?: boolean;
+  prepareWorkspace?: () => Promise<void>;
+  foundationAgentId?: string | null;
   clock?: () => Date | string;
   failpoint?: string | null;
 }): Promise<FoundationBootstrapResult>;

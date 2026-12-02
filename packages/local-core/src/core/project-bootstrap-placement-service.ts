@@ -43,6 +43,8 @@ export interface ProjectBootstrapPlacementServiceOptions {
 export interface FoundationBootstrapInput {
   bootstrapId?: string | null;
   userDisplayName?: string;
+  conversationFirst?: boolean;
+  foundationAgentId?: (typeof FOUNDATION_AGENT_IDS)[number];
 }
 
 export interface PersistentAgentPlacementInput {
@@ -168,9 +170,14 @@ function compositionAdmission(
       ? { allowed: true, sessionMode, taskMode }
       : repairResult('fresh', 'project_composition_authority_precedes_foundation');
   }
+  const phase = sagaPhase(foundation);
+  if (phase === 'workspace_prepared') {
+    return sessionMode === 'missing' && taskMode !== 'missing'
+      ? repairResult(foundation.status, 'session_binding_authority_missing_after_workspace_preparation')
+      : { allowed: true, sessionMode, taskMode };
+  }
   if (foundation.status === 'incomplete' || foundation.status === 'prepared') {
-    const phase = sagaPhase(foundation);
-    if (foundation.status === 'prepared' && phase === 'complete') {
+    if (foundation.status === 'prepared' && (phase === 'complete' || phase === 'workspace_ready')) {
       if (sessionMode === 'missing') {
         return repairResult('prepared', 'session_binding_authority_missing_after_foundation_completion');
       }
@@ -636,6 +643,14 @@ export class ProjectBootstrapPlacementService {
     });
     const admission = compositionAdmission(foundationPreflight, sessionPreflight, taskPreflight);
     if ('result' in admission) return admission.result;
+    let taskAuthority: Awaited<ReturnType<PlacementTaskPort['ensureAuthority']>> | undefined;
+    const prepareWorkspace = async () => {
+      await this.#verifyRuntime();
+      taskAuthority = await this.#taskPort.ensureAuthority({
+        projectId: this.project_id,
+        policy: authorityPolicy(admission.taskMode)
+      });
+    };
     const result = await executionKernel.runFoundationBootstrapV3({
       projectRoot: this.#projectRoot,
       projectId: this.project_id,
@@ -645,20 +660,15 @@ export class ProjectBootstrapPlacementService {
       organizationStore: this.#organizationStore,
       sessionPort: this.#foundationSessionPort,
       sessionAuthorityPolicy: authorityPolicy(admission.sessionMode),
+      conversationFirst: input.conversationFirst,
+      foundationAgentId: input.foundationAgentId,
+      prepareWorkspace,
       clock: this.#now
     });
-    let taskAuthorityChanged = false;
-    if (result.status === 'ready') {
-      await this.#verifyRuntime();
-      const taskAuthority = await this.#taskPort.ensureAuthority({
-        projectId: this.project_id,
-        policy: authorityPolicy(admission.taskMode)
-      });
-      taskAuthorityChanged = taskAuthority.changed;
-    }
+    if (result.status === 'ready' && !taskAuthority) await prepareWorkspace();
     return {
       ...result,
-      no_write: result.no_write === true && !taskAuthorityChanged
+      no_write: result.no_write === true && !taskAuthority?.changed
     } as unknown as Record<string, unknown>;
   }
 

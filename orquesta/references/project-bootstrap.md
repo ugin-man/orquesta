@@ -10,13 +10,13 @@ After a successful `project.bootstrap` operation:
 - OrganizationStore V3 owns `agents.json`, `organization.json`, and `formations.json`;
 - PlacementTaskPort owns `placement-tasks.json` while the separate coordination controller retains `tasks.json`;
 - SessionBindingStore owns `session-bindings.json` while `sessions.json` may remain a Codex thread projection;
-- `orchestrator`, `orquesta-admin`, and `user-support` each have an accepted Foundation session binding before any Foundation agent is activated;
+- the Assistant is available in fresh P3 projects after local preparation. The three Foundation roles are recorded and each gets its accepted session binding before that role is activated;
 - `project-bootstrap.json` records the durable bootstrap saga;
 - a repeated call is a no-write success.
 
 The project may open without a forced questionnaire. The user explains the work in normal conversation. Additional specialists appear later through PlacementIntent when the work actually needs them.
 
-When `project-bootstrap.json` is complete and all three Foundation bindings are accepted, treat that state as ready. Do not create `CURRENT_ORCHESTRA.md`, repeat bootstrap probes, or search unrelated history to compensate for its absence.
+The Desktop/runtime can report readiness from either `workspace_ready` or a verified legacy `complete` saga. For `workspace_ready`, the Foundation roles acquire sessions individually on first use. Do not create `CURRENT_ORCHESTRA.md`, repeat bootstrap probes, or search unrelated history to compensate for its absence.
 
 ## Required Route
 
@@ -24,7 +24,7 @@ When `project-bootstrap.json` is complete and all three Foundation bindings are 
 2. Call the Desktop/runtime `project.bootstrap` operation with no renderer-supplied root path. The runtime derives the root from its selected project authority.
 3. Let the bootstrap classifier distinguish `fresh`, `ready`, `incomplete`, `partial`, `mixed_v2`, and `unsupported` state.
 4. For `fresh` or resumable `incomplete` state, let the package transaction initialize or continue the V3 organization, PlacementTaskPort, SessionBindingStore, and saga.
-5. Require accepted Foundation bindings for all three Foundation agents before activation.
+5. For fresh P3 projects, open the Assistant after the local stores and role context are ready. For an existing legacy saga, let its saved session requests and activation receipts settle through the original route.
 6. Re-read through the normal repository projection. Do not treat the operation result alone as visible proof.
 
 Do not create or repair `agents.json`, `organization.json`, `formations.json`, `tasks.json`, `placement-tasks.json`, `sessions.json`, `session-bindings.json`, or `project-bootstrap.json` directly. Do not invoke Setup handlers, provisioning batches, organization-decision scripts, or legacy migration writers. If `project.bootstrap` is unavailable, record an explicit recovery gap; do not synthesize partial state.

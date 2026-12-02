@@ -31,6 +31,8 @@ const BOOTSTRAP_PHASES = Object.freeze([
   "foundation_sessions_bound",
   "organization_agents_activated",
   "complete",
+  "workspace_prepared",
+  "workspace_ready",
 ]);
 const CLASSIFICATIONS = Object.freeze([
   "fresh",
@@ -356,6 +358,12 @@ function validateSaga(value, { projectId = null } = {}) {
       activeCount += 1;
     }
   }
+  if (value.phase === "workspace_prepared" || value.phase === "workspace_ready") {
+    if (value.phase === "workspace_prepared" && FOUNDATION_AGENT_IDS.some((id) => value.session_bindings[id].status !== "not_requested")) {
+      fail("FOUNDATION_BOOTSTRAP_STATE_INVALID", "Workspace preparation cannot contain a Foundation session request");
+    }
+    return value;
+  }
   const phaseIndex = BOOTSTRAP_PHASES.indexOf(value.phase);
   if (phaseIndex >= BOOTSTRAP_PHASES.indexOf("foundation_sessions_bound") && acceptedCount !== FOUNDATION_AGENT_IDS.length) {
     fail("FOUNDATION_BOOTSTRAP_STATE_INVALID", "Bound Foundation bootstrap phase requires every accepted session binding");
@@ -378,7 +386,7 @@ function organizationEvidence(snapshot) {
   };
 }
 
-function initialSaga({ projectId, bootstrapId, organization, createdAt }) {
+function initialSaga({ projectId, bootstrapId, organization, createdAt, conversationFirst }) {
   const sessionBindings = {};
   const activations = {};
   for (const agentId of FOUNDATION_AGENT_IDS) {
@@ -394,7 +402,7 @@ function initialSaga({ projectId, bootstrapId, organization, createdAt }) {
     revision: 0,
     project_id: projectId,
     bootstrap_id: bootstrapId,
-    phase: "organization_initialized_with_provisioning_agents",
+    phase: conversationFirst ? "workspace_prepared" : "organization_initialized_with_provisioning_agents",
     organization,
     session_bindings: sessionBindings,
     activations,
@@ -418,7 +426,7 @@ function phaseAtLeast(current, minimum) {
 }
 
 function sessionAuthorityMayBeCreated(saga) {
-  return saga.phase === "organization_initialized_with_provisioning_agents"
+  return (saga.phase === "workspace_prepared" || saga.phase === "organization_initialized_with_provisioning_agents")
     && FOUNDATION_AGENT_IDS.every((agentId) => saga.session_bindings[agentId].status === "not_requested");
 }
 
@@ -449,6 +457,22 @@ function foundationAgentsActive(snapshot) {
   return snapshot?.status === "ready" && FOUNDATION_AGENT_IDS.every((agentId) => (
     snapshot.bundle.agentRegistry.agents.some((agent) => agent.agent_id === agentId && agent.lifecycle_state === "active")
   ));
+}
+
+function pendingWorkspaceActivations(saga) {
+  if (saga?.phase !== "workspace_ready") return [];
+  return FOUNDATION_AGENT_IDS.filter((id) => saga.session_bindings[id].status !== "not_requested"
+    && saga.activations[id].status !== "active");
+}
+
+function workspaceActivationsMatch(snapshot, saga) {
+  return FOUNDATION_AGENT_IDS.every((agentId) => {
+    const agent = snapshot.bundle.agentRegistry.agents.find((record) => record.agent_id === agentId);
+    const activation = saga.activations[agentId];
+    const committed = activation.command !== null && snapshot.controller.applied_command_ids.includes(activation.command.command_id);
+    return committed ? agent?.lifecycle_state === "active"
+      : agent?.lifecycle_state === "provisioning" && activation.status !== "active";
+  });
 }
 
 function activationReceiptsMatch(snapshot, saga) {
@@ -607,6 +631,11 @@ function classifyFoundationBootstrapV3({
       || snapshot.bundle.organization.revision < saga.organization.revision) {
       return classification("partial", "project_bootstrap_organization_binding_mismatch");
     }
+    if (saga.phase === "workspace_ready") {
+      return workspaceActivationsMatch(snapshot, saga)
+        ? classification("ready", "foundation_workspace_ready", { saga, organization: snapshot })
+        : classification("partial", "workspace_foundation_activation_mismatch");
+    }
     if (saga.phase === "complete") {
       return foundationAgentsActive(snapshot) && activationReceiptsMatch(snapshot, saga)
         ? classification("ready", "foundation_bootstrap_complete", { saga, organization: snapshot })
@@ -663,7 +692,10 @@ async function verifyRecordedBindings({ saga, sessionPort, projectId }) {
   const bindings = {};
   for (const agentId of FOUNDATION_AGENT_IDS) {
     const entry = saga.session_bindings[agentId];
-    if (entry.status !== "accepted") return { ok: false, reason: `binding_not_recorded:${agentId}` };
+    if (entry.status !== "accepted") {
+      if (saga.phase === "workspace_ready") continue;
+      return { ok: false, reason: `binding_not_recorded:${agentId}` };
+    }
     const observed = await sessionPort.findAcceptedFoundationBinding({
       projectId,
       bootstrapId: saga.bootstrap_id,
@@ -702,6 +734,9 @@ async function runFoundationBootstrapV3({
   organizationStore = null,
   sessionPort,
   sessionAuthorityPolicy,
+  conversationFirst = false,
+  prepareWorkspace = null,
+  foundationAgentId = null,
   clock = () => new Date(),
   failpoint: configuredFailpoint = null,
 } = {}) {
@@ -736,10 +771,16 @@ async function runFoundationBootstrapV3({
     expectedWriterPid: process.pid,
   });
 
+  if (foundationAgentId !== null && !FOUNDATION_AGENT_IDS.includes(foundationAgentId)) {
+    fail("FOUNDATION_BOOTSTRAP_INPUT_INVALID", "foundationAgentId is invalid");
+  }
   let observed = classify();
   const rejected = failClosedResult(observed);
   if (rejected) return rejected;
-  if (observed.status === "ready") {
+  if (foundationAgentId !== null && observed.saga?.phase !== "workspace_ready") {
+    return { status: "unsupported", classification: observed.status, reason: "foundation_session_not_deferred", no_write: true };
+  }
+  if (observed.status === "ready" && foundationAgentId === null && pendingWorkspaceActivations(observed.saga).length === 0) {
     if (observed.saga.bootstrap_id !== resolvedBootstrapId) {
       return { status: "unsupported", classification: "unsupported", reason: "bootstrap_identity_conflict", no_write: true };
     }
@@ -800,6 +841,7 @@ async function runFoundationBootstrapV3({
         bootstrapId: resolvedBootstrapId,
         organization: organizationEvidence(snapshot),
         createdAt,
+        conversationFirst,
       });
       writeAtomic(paths, saga);
       failpoint(configuredFailpoint, "after_saga_created");
@@ -817,6 +859,7 @@ async function runFoundationBootstrapV3({
         bootstrapId: resolvedBootstrapId,
         organization: organizationEvidence(snapshot),
         createdAt,
+        conversationFirst,
       });
       writeAtomic(paths, saga);
       changed = true;
@@ -837,11 +880,26 @@ async function runFoundationBootstrapV3({
     }
     const sessionInitialization = await sessionPort.ensureAuthority({ projectId, policy: sessionAuthorityPolicy });
     changed = mutationChanged(sessionInitialization) || changed;
-    for (const agentId of FOUNDATION_AGENT_IDS) {
+    if (saga.phase === "workspace_prepared") {
+      if (typeof prepareWorkspace !== "function") fail("FOUNDATION_BOOTSTRAP_INPUT_INVALID", "Workspace authority initializer is required");
+      await prepareWorkspace();
+      failpoint(configuredFailpoint, "after_workspace_authorities_initialized");
+      saga = mutateSaga(paths, saga, clock, (next) => { next.phase = "workspace_ready"; });
+      observed = classify();
+      if (observed.status !== "ready") fail("FOUNDATION_BOOTSTRAP_COMPLETION_INVALID", "Workspace preparation did not settle");
+      return readyResult(observed, {}, false);
+    }
+
+    const deferred = saga.phase === "workspace_ready";
+    // Workspace-only readiness never dispatches an old role. Its first explicit
+    // use follows the same durable request, receipt, and activation protocol.
+    const agentIds = !deferred ? FOUNDATION_AGENT_IDS
+      : foundationAgentId ? [foundationAgentId] : pendingWorkspaceActivations(saga);
+    for (const agentId of agentIds) {
       let entry = saga.session_bindings[agentId];
       if (entry.status === "not_requested") {
         saga = mutateSaga(paths, saga, clock, (next) => {
-          next.phase = "foundation_sessions_provisioning";
+          if (!deferred) next.phase = "foundation_sessions_provisioning";
           next.session_bindings[agentId].status = "requested";
         });
         changed = true;
@@ -857,6 +915,7 @@ async function runFoundationBootstrapV3({
       if (!accepted && entry.status === "accepted") {
         return { status: "repair_required", classification: "incomplete", reason: `accepted_binding_missing:${agentId}`, no_write: !changed };
       }
+      if (!accepted && deferred && foundationAgentId === null) continue;
       if (!accepted) {
         const agent = snapshot.bundle.agentRegistry.agents.find((record) => record.agent_id === agentId);
         const acknowledged = normalizeAcceptedBinding(await sessionPort.provisionFoundationAgent({
@@ -888,12 +947,13 @@ async function runFoundationBootstrapV3({
         failpoint(configuredFailpoint, `after_session_accepted:${agentId}`);
       }
     }
-    if (!phaseAtLeast(saga.phase, "foundation_sessions_bound")) {
+    if (!deferred && !phaseAtLeast(saga.phase, "foundation_sessions_bound")) {
       saga = mutateSaga(paths, saga, clock, (next) => { next.phase = "foundation_sessions_bound"; });
       changed = true;
     }
 
-    for (const agentId of FOUNDATION_AGENT_IDS) {
+    for (const agentId of agentIds) {
+      if (saga.session_bindings[agentId].status !== "accepted") continue;
       let activation = saga.activations[agentId];
       snapshot = store.inspect();
       if (snapshot.status !== "ready") fail("FOUNDATION_BOOTSTRAP_ORGANIZATION_INVALID", `Organization store became ${snapshot.status}`);
@@ -968,11 +1028,11 @@ async function runFoundationBootstrapV3({
         failpoint(configuredFailpoint, `after_activation_recorded:${agentId}`);
       }
     }
-    if (!phaseAtLeast(saga.phase, "organization_agents_activated")) {
+    if (!deferred && !phaseAtLeast(saga.phase, "organization_agents_activated")) {
       saga = mutateSaga(paths, saga, clock, (next) => { next.phase = "organization_agents_activated"; });
       changed = true;
     }
-    if (saga.phase !== "complete") {
+    if (!deferred && saga.phase !== "complete") {
       saga = mutateSaga(paths, saga, clock, (next) => { next.phase = "complete"; });
       changed = true;
     }

@@ -1149,7 +1149,7 @@ describe('Desktop Next work-first shell', () => {
 
     await waitFor(() => expect(bootstrapProject).toHaveBeenCalledOnce());
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(screen.getByText('Preparing the orchestrator and foundation agents…')).toBeInTheDocument();
+    expect(screen.getByText('Preparing the project conversation…')).toBeInTheDocument();
 
     preparation.resolve({ status: 'ready', noWrite: true, reason: null });
     expect(await screen.findByRole('region', { name: 'Work conversation' })).toBeInTheDocument();
@@ -1327,7 +1327,7 @@ describe('Desktop Next work-first shell', () => {
     render(<App client={client} />);
 
     expect(await screen.findByRole('heading', { level: 1, name: /Could not start/ })).toBeInTheDocument();
-    expect(screen.queryByText('Preparing the orchestrator and foundation agents…')).not.toBeInTheDocument();
+    expect(screen.queryByText('Preparing the project conversation…')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'TRY AGAIN' }));
 
     expect(await screen.findByRole('region', { name: 'Work conversation' })).toBeInTheDocument();

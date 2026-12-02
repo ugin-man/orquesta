@@ -275,6 +275,45 @@ test("fresh bootstrap binds all sessions before activation and a ready rerun is 
   assert.deepEqual(digestTree(path.join(root, ".orquesta")), before);
 });
 
+test("prepares a workspace without requesting Foundation turns and recovers exact deferred activation", async (t) => {
+  const root = projectRoot(t);
+  const sessionPort = createSessionPort(root);
+  const options = { sessionPort, conversationFirst: true, clock: sequenceClock() };
+  let workspacePrepared = false;
+  const prepareWorkspace = async () => {
+    assert.equal(sessionPort.calls.initialize + sessionPort.calls.require > 0, true);
+    workspacePrepared = true;
+  };
+  await assert.rejects(bootstrap(root, { ...options, prepareWorkspace, failpoint: "after_workspace_authorities_initialized" }),
+    { code: "FOUNDATION_BOOTSTRAP_FAILPOINT" });
+  assert.equal(workspacePrepared, true);
+  assert.equal(readJson(statePath(root, "project-bootstrap.json")).phase, "workspace_prepared");
+  assert.equal(classifyFoundationBootstrapV3({ projectRoot: root, projectId: PROJECT_ID }).status, "incomplete");
+
+  const first = await bootstrap(root, { ...options, prepareWorkspace });
+  assert.equal(first.result.status, "ready");
+  assert.deepEqual(first.result.session_bindings, {});
+  assert.deepEqual(first.result.agent_ids, FOUNDATION_AGENT_IDS);
+  assert.equal(sessionPort.calls.provision.length, 0);
+
+  await assert.rejects(bootstrap(root, { ...options, foundationAgentId: "orquesta-admin", failpoint: "after_agent_commit:orquesta-admin" }),
+    { code: "FOUNDATION_BOOTSTRAP_FAILPOINT" });
+  const resumed = await bootstrap(root, options);
+  assert.equal(resumed.result.status, "ready");
+  assert.deepEqual(Object.keys(resumed.result.session_bindings), ["orquesta-admin"]);
+  const saga = readJson(statePath(root, "project-bootstrap.json"));
+  assert.equal(saga.phase, "workspace_ready");
+  assert.equal(saga.activations["orquesta-admin"].status, "active");
+  assert.equal(saga.session_bindings.orchestrator.status, "not_requested");
+  assert.equal(saga.session_bindings["user-support"].status, "not_requested");
+
+  const before = digestTree(path.join(root, ".orquesta"));
+  const reopened = await bootstrap(root, options);
+  assert.equal(reopened.result.no_write, true);
+  assert.deepEqual(digestTree(path.join(root, ".orquesta")), before);
+  assert.deepEqual(sessionPort.calls.provision.map(call => call.agent.agent_id), ["orquesta-admin"]);
+});
+
 test("resumes the durable gap after Organization initialization without duplicating sessions", async (t) => {
   const root = projectRoot(t);
   const sessionPort = createSessionPort(root);
@@ -314,7 +353,8 @@ test("resumes an accepted session from the exact request without reprovisioning 
   );
   assert.equal(sessionPort.calls.provision.filter((call) => call.agent.agent_id === "orchestrator").length, 1);
   assert.equal(classifyFoundationBootstrapV3({ projectRoot: root, projectId: PROJECT_ID }).status, "incomplete");
-  const resumed = await bootstrap(root, { sessionPort, clock: sequenceClock(Date.parse("2026-08-24T03:00:00.000Z")) });
+  const resumed = await bootstrap(root, { sessionPort, conversationFirst: true, clock: sequenceClock(Date.parse("2026-08-24T03:00:00.000Z")) });
+  assert.equal(readJson(statePath(root, "project-bootstrap.json")).phase, "complete");
   assert.equal(resumed.result.status, "ready");
   assert.equal(sessionPort.calls.provision.filter((call) => call.agent.agent_id === "orchestrator").length, 1);
   assert.equal(sessionPort.calls.provision.length, 3);

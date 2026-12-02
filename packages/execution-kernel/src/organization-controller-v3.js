@@ -1,7 +1,7 @@
 "use strict";
 
 const { canonicalHash, canonicalJson } = require("@orquesta/contracts");
-const { FOUNDATION_AGENT_IDS, createOrganizationV3Bundle } = require("./organization-v3");
+const { FOUNDATION_AGENT_IDS, createOrganizationV3Bundle, provisioningWorkAgentCount } = require("./organization-v3");
 
 const COMMAND_KINDS = new Set([
   "apply_organization_decision",
@@ -343,7 +343,7 @@ function validateAcceptedSessionBinding(binding) {
 }
 
 function validateProvisioningCapacity(current, newAgentCount) {
-  const currentProvisioning = current.agentRegistry.agents.filter((agent) => agent.lifecycle_state === "provisioning").length;
+  const currentProvisioning = provisioningWorkAgentCount(current.agentRegistry.agents);
   const maximum = current.organization.policy.max_concurrent_provisioning;
   if (currentProvisioning + newAgentCount > maximum) {
     fail("ORGANIZATION_PROVISIONING_CAPACITY", `provisioning would exceed policy maximum ${maximum}`);

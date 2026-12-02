@@ -93,11 +93,14 @@ test("fresh foundation is exactly three agents under the canonical user authorit
   assert.ok(validateOrganizationV3Bundle(rogueFoundation).issues.some(({ code }) => code === "FOUNDATION_AGENT_ID_INVALID"));
 
   const overCapacity = clone(foundation);
-  overCapacity.agentRegistry.agents.push({
-    agent_id: "fourth-provisioning", role_id: "implementation", role_version: 1,
+  const workAgents = Array.from({ length: 4 }, (_, index) => ({
+    agent_id: `work-${index + 1}`, role_id: "implementation", role_version: 1,
     mission: "Exceed saved policy capacity.", context_scope: ["project"], lifecycle_state: "provisioning",
-    origin: "controller", created_from_ref: { kind: "task", id: "T-FOURTH" }, retired_at: null
-  });
+    origin: "controller", created_from_ref: { kind: "task", id: `T-${index + 1}` }, retired_at: null
+  }));
+  overCapacity.agentRegistry.agents.push(...workAgents.slice(0, 3));
+  assert.equal(validateOrganizationV3Bundle(overCapacity).ok, true, "Foundation roles do not reserve work slots");
+  overCapacity.agentRegistry.agents.push(workAgents[3]);
   assert.ok(validateOrganizationV3Bundle(overCapacity).issues.some(({ code }) => code === "PROVISIONING_CAPACITY_EXCEEDED"));
   assert.throws(() => createOrganizationV3Bundle(overCapacity), /PROVISIONING_CAPACITY_EXCEEDED/);
 
