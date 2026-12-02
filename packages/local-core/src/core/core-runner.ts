@@ -196,10 +196,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
     },
     enrichSkills: (rootPath, skills, signal) => enrichSkillCatalog(rootPath, skills, signal,
       (request, abort) => runtime.generateSkillCues(request, abort)),
-    readAvailableSkills: async rootPath => {
-      const { skills } = await runtime.getRoleCapabilities(rootPath);
-      return skills.map(({ id, name, description, enabled }) => ({ id, name, description, enabled }));
-    }
+    readAvailableSkills: rootPath => runtime.getComposerCapabilities(rootPath),
   });
   const inspections = new InspectionRunController({ runtime });
   const workflows = new WorkflowRunController({ runtime });
@@ -403,6 +400,7 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
         } else if (request.type === 'repository.get-snapshot') {
           const snapshot = repository.getSnapshot();
           repository.scheduleProjectFiles();
+          if (request.refreshComposerCapabilities) void repository.refreshAvailableSkills();
           send({ type: 'repository.snapshot.result', correlationId: request.correlationId, snapshot });
         } else if (request.type === 'business.work-orders.read') {
           const rootPath = writerLeases.selectedRootPath;

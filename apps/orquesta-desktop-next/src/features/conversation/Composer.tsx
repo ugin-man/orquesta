@@ -36,7 +36,8 @@ import { UserMessageError, userMessage } from '../../application/user-message';
 import { userMessageCopy } from '../../presentation/user-copy';
 import { VoiceCaptureController, type VoiceCaptureHandle } from './voice-capture';
 import { LucaSchedulingSuggestion } from './LucaSchedulingSuggestion';
-import { attachSkillToDraft, createLucaSkillMatcher } from './luca-scheduling';
+import { createLucaCapabilityMatcher } from './luca-scheduling';
+import { readComposerSelection, selectComposerCapability } from '../../../../../packages/local-core/src/shared/composer-capability';
 import {
   ATTACHMENT_PICKER_ACCEPT,
   fitsMessageTextPolicy,
@@ -112,8 +113,10 @@ export function Composer({
     && ['accepted', 'working'].includes(activity.phase));
   const steerBlocked = steerMode && (activeTurnKey === state.turnMutationAcceptedTurnKey
     || activeTurnKey === state.turnMutationOutcomeUnknownTurnKey);
+  const selection = readComposerSelection(state.draft);
+  const draftText = selection?.text ?? state.draft;
   const stopPending = state.sending && state.conversationAction === 'stop';
-  const stopMode = stopPending || (steerMode && !state.draft.trim());
+  const stopMode = stopPending || (steerMode && !draftText.trim());
   const projectLifecycle = selectProjectLifecycle(state);
   const noProject = projectLifecycle === 'no_project';
   const registeredInactive = projectLifecycle === 'registered_inactive';
@@ -137,13 +140,13 @@ export function Composer({
     && !voiceSendIntentQueued && !state.sending && !steerBlocked && !transitionLocked && !dispatchBlocked && !activeTurn,
   );
   const projectActionLocked = transitionLocked || state.voiceCapturePhase !== 'idle';
-  const canSend = Boolean(agent && state.draft.trim() && fitsMessageTextPolicy(state.draft)
+  const canSend = Boolean(agent && draftText.trim() && fitsMessageTextPolicy(state.draft)
     && state.runtimeAuthority && !state.sending
     && !state.attachmentSelectionPending && !state.attachmentRemovalPending
     && state.voiceCapturePhase === 'idle'
     && !steerBlocked && !transitionLocked && !dispatchBlocked && (!activeTurn || steerMode));
-  const canStartProject = Boolean(noProject && state.draft.trim() && onNewProject && !projectActionLocked);
-  const canResumeProject = Boolean(registeredInactive && state.draft.trim() && onOpenProjects && !projectActionLocked);
+  const canStartProject = Boolean(noProject && draftText.trim() && onNewProject && !projectActionLocked);
+  const canResumeProject = Boolean(registeredInactive && draftText.trim() && onOpenProjects && !projectActionLocked);
   const attachmentBusy = state.sending || state.attachmentSelectionPending
     || state.attachmentRemovalPending || steerMode;
   const composerSettingsLocked = transitionLocked || activeTurn || state.sending;
@@ -152,26 +155,19 @@ export function Composer({
     ? compactModelLabel(selectedModel.displayName)
     : state.runtimeModelsLoading ? (locale === 'ja' ? '読込中' : 'Loading') : (locale === 'ja' ? 'モデル' : 'Model');
   const effortLabel = reasoningEffortLabel(state.composerReasoningEffort, locale);
-  const catalog = state.snapshot?.availableSkills;
-  const matchSkill = useMemo(() => createLucaSkillMatcher(catalog ?? []), [catalog]);
-  const suggestedSkill = useMemo(() => isComposing ? null : matchSkill(state.draft), [isComposing, matchSkill, state.draft]);
-  const suggestionKey = suggestedSkill && agent ? JSON.stringify([projectId, agent.id, suggestedSkill.id]) : null;
-  const hasDraft = Boolean(state.draft.trim());
+  const catalog = state.snapshot?.availableComposerCapabilities;
+  const matchCapability = useMemo(() => createLucaCapabilityMatcher(catalog ?? []), [catalog]);
+  const suggestedCapability = !selection && canSend && !isComposing ? matchCapability(draftText) : null;
+  const suggestionKey = suggestedCapability && agent ? JSON.stringify([projectId, agent.id, suggestedCapability.id]) : null;
+  const hasDraft = Boolean(draftText.trim());
   useEffect(() => { if (!hasDraft) setDismissedSuggestionKey(null); }, [hasDraft]);
-  const visibleSuggestion = suggestedSkill
-    && fitsMessageTextPolicy(attachSkillToDraft(state.draft, suggestedSkill))
-    && suggestionKey !== dismissedSuggestionKey ? suggestedSkill : null;
-  const applySuggestedSkill = () => {
+  const visibleSuggestion = suggestedCapability
+    && fitsMessageTextPolicy(selectComposerCapability(draftText, suggestedCapability))
+    && suggestionKey !== dismissedSuggestionKey ? suggestedCapability : null;
+  const applySuggestion = () => {
     if (!visibleSuggestion) return;
-    const selectionStart = draftRef.current?.selectionStart ?? state.draft.length;
-    const selectionEnd = draftRef.current?.selectionEnd ?? selectionStart;
-    const next = attachSkillToDraft(state.draft, visibleSuggestion);
-    const prefixLength = next.length - state.draft.length;
-    store.setDraft(next);
-    window.requestAnimationFrame(() => {
-      draftRef.current?.focus();
-      draftRef.current?.setSelectionRange(selectionStart + prefixLength, selectionEnd + prefixLength);
-    });
+    store.setDraft(selectComposerCapability(draftText, visibleSuggestion));
+    draftRef.current?.focus();
   };
   const cancelRuntimeSubmenuClose = () => {
     if (runtimeSubmenuCloseTimerRef.current === null) return;
@@ -309,6 +305,11 @@ export function Composer({
     const composing = composingRef.current
       || event.nativeEvent.isComposing
       || event.nativeEvent.keyCode === 229;
+    if (event.key === 'Escape' && !composing && visibleSuggestion) {
+      event.preventDefault();
+      setDismissedSuggestionKey(suggestionKey);
+      return;
+    }
     if (event.key === 'Enter' && !event.shiftKey && !composing) {
       event.preventDefault();
       send();
@@ -530,9 +531,11 @@ export function Composer({
         <textarea
           id="command-draft"
           ref={draftRef}
-          value={state.draft}
+          value={draftText}
+          onFocus={() => { void store.refreshComposerCapabilities(); }}
           onChange={(event) => {
-            if (fitsMessageTextPolicy(event.target.value)) store.setDraft(event.target.value);
+            const text = (selection?.prefix ?? '') + event.target.value;
+            if (fitsMessageTextPolicy(text)) store.setDraft(text);
           }}
           onCompositionStart={() => { composingRef.current = true; setIsComposing(true); }}
           onCompositionEnd={() => { composingRef.current = false; setIsComposing(false); }}
@@ -545,13 +548,21 @@ export function Composer({
             ? (locale === 'ja' ? '何を作りたいか、どこから始めたいかを入力…' : 'Describe what you want to build or where you want to begin…')
             : (locale === 'ja' ? 'エージェントへ指示…' : 'Direct the agent…')}
           rows={3}
-          maxLength={MESSAGE_TEXT_MAX_LENGTH_HINT}
+          maxLength={MESSAGE_TEXT_MAX_LENGTH_HINT - (selection?.prefix.length ?? 0)}
           disabled={transitionLocked}
         />
+        {selection && <div className="composer-selected-capability">
+          <span>{selection.label}</span>
+          <button type="button"
+            aria-label={locale === 'ja' ? '選んだ機能を外す' : 'Remove selected capability'}
+            disabled={transitionLocked || state.sending}
+            onClick={() => { store.setDraft(draftText); draftRef.current?.focus(); }}
+          ><X aria-hidden="true" /></button>
+        </div>}
         {visibleSuggestion && <LucaSchedulingSuggestion
-          skill={visibleSuggestion}
+          capability={visibleSuggestion}
           locale={locale}
-          onApply={applySuggestedSkill}
+          onApply={applySuggestion}
           onDismiss={() => setDismissedSuggestionKey(suggestionKey)}
         />}
         <div className="composer-action-row" ref={composerControlsRef}>

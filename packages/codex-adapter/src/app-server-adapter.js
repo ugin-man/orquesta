@@ -17,6 +17,7 @@ const { createDynamicToolRelay } = require("./dynamic-tool-relay");
 const { createJsonlTransport } = require("./jsonl-transport");
 const { createModelEvidence } = require("./model-evidence");
 const { normalizeAppServerFrame } = require("./provider-contract");
+const { readComposerPlugins } = require("./composer-plugins");
 const { resolveBundledCodexRuntime } = require("./runtime-path");
 
 const APP_SERVER_MAX_LINE_BYTES = 64 * 1024 * 1024;
@@ -1320,10 +1321,11 @@ function createAppServerAdapter({
             // explicit disables too. These overrides are per thread, never saved.
             return outside || skill.enabled === false ? [skill.path] : [];
           });
-          toolConfiguration.conversation_skill_catalog = entry.skills.filter(skill => skill.enabled !== false && typeof skill.name === 'string')
+          toolConfiguration.conversation_skill_catalog = entry.skills.filter(skill => skill.enabled === true && typeof skill.name === 'string')
             .map(skill => ({
               name: skill.name,
               path: skill.path,
+              ...(typeof skill.pluginId === "string" ? { pluginId: skill.pluginId } : {}),
               description: typeof skill.description === 'string' ? skill.description : '',
               enabled: true
             }));
@@ -1399,6 +1401,23 @@ function createAppServerAdapter({
   });
   return Object.freeze({
     ...adapter,
+    listComposerPlugins({ correlationId, cwd, matchesPlugin, threadId = null }) {
+      assertCorrelationId(correlationId);
+      return run("listComposerPlugins", correlationId, async () => {
+        const paths = typeof cwd === "string" && /^(?:[a-z]:[\\/]|\\\\)/i.test(cwd) ? path.win32 : path;
+        if (typeof cwd !== "string" || !paths.isAbsolute(cwd)) throw new Error("composer_plugin_cwd_required");
+        await ensureInitialized();
+        const connection = transport;
+        const plugins = await readComposerPlugins(async (method, params) => {
+          validateRequest(method, params);
+          const result = await connection.request(method, params);
+          validateResponse(method, result);
+          return result;
+        }, { cwd, matchesPlugin, threadId });
+        if (transport !== connection) throw new Error("Provider connection changed during plugin discovery");
+        return success("listComposerPlugins", correlationId, { plugins });
+      });
+    },
     async unsubscribeThread({ correlationId, threadId } = {}) {
       assertCorrelationId(correlationId);
       return run("unsubscribeThread", correlationId, async () => {

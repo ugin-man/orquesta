@@ -1,4 +1,6 @@
 import path from 'node:path';
+import { readComposerSelection } from '../shared/composer-capability';
+import { composerCatalog, composerPluginId, composerSkillId, ComposerCapabilityUnavailableError, type ComposerPlugin } from './composer-capabilities';
 import { tmpdir } from 'node:os';
 import { mkdtemp, rmdir } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
@@ -51,6 +53,7 @@ export interface CanonicalCodexAdapter {
   steerTurn(input: UnknownRecord): Promise<UnknownRecord>;
   interruptTurn(input: UnknownRecord): Promise<UnknownRecord>;
   readThread(input: UnknownRecord): Promise<UnknownRecord>;
+  listComposerPlugins?(input: UnknownRecord): Promise<UnknownRecord>;
   listThreadTurns?(input: UnknownRecord): Promise<UnknownRecord>;
   runtimeInfo(input: UnknownRecord): Promise<UnknownRecord>;
   respondToApproval(input: UnknownRecord): Promise<UnknownRecord>;
@@ -1398,11 +1401,6 @@ export class DesktopCodexService {
     const projectBoundary = selectedProjectThreadBoundary(input.rootPath);
     const params: UnknownRecord = { ...projectBoundary };
     if (conversation?.access === 'project-work' && !isP3Specialist(input.targetAgentId)) throw new Error('specialist_work_capability_required');
-    const skills = new Map((conversation?.skillInputs ?? []).map(skill => [skill.name, skill]));
-    if (input.humanSkillMentions) {
-      const mentioned = await this.mentionedSkill(input.rootPath, input.text);
-      if (mentioned) skills.set(mentioned.name, mentioned);
-    }
     if (input.nativeAgentPolicy === 'disabled') {
       params.config = { ...record(params.config), agents: { enabled: false } };
     }
@@ -1508,6 +1506,20 @@ export class DesktopCodexService {
     this.evidenceByThread.set(threadId, evidence);
     this.projectByThread.set(threadId, input.projectId);
     this.targetByThread.set(threadId, input.targetAgentId);
+    let userInput;
+    try {
+      userInput = input.humanSkillMentions
+        ? await this.resolveComposerInput(input.rootPath, input.text, threadId)
+        : { text: input.text };
+    } catch (error) {
+      this.attachmentBroker.abortPrepared(preparedAttachments);
+      if (error instanceof ComposerCapabilityUnavailableError) {
+        throw new DispatchTerminalError(error.code, error.message, input.messageId!, input.actionFingerprint!);
+      }
+      throw error;
+    }
+    const skills = new Map((conversation?.skillInputs ?? []).map(skill => [skill.name, skill]));
+    if (userInput.capability?.type === 'skill') skills.set(userInput.capability.name, userInput.capability);
     await input.onTurnStarting?.(threadId);
     const turnStartedAt = this.options.now().getTime();
     let turnResult: UnknownRecord;
@@ -1537,8 +1549,9 @@ export class DesktopCodexService {
         threadId,
         input: [
           { type: 'text', text: routeText(input.targetAgentId, conversation?.messageSource === 'human'
-            ? `HOST MESSAGE SOURCE: human user, speaking directly to you.\n\n${input.text}` : input.text), text_elements: [] },
+            ? `HOST MESSAGE SOURCE: human user, speaking directly to you.\n\n${userInput.text}` : userInput.text), text_elements: [] },
           ...Array.from(skills.values(), skill => ({ type: 'skill', name: skill.name, path: skill.path })),
+          ...(userInput.capability?.type === 'mention' ? [userInput.capability] : []),
           ...(attachmentGuide ? [{ type: 'text', text: attachmentGuide, text_elements: [] }] : []),
           ...input.attachments
             .filter((attachment) => attachment.kind === 'image')
@@ -1692,15 +1705,15 @@ export class DesktopCodexService {
   async steerTurn(input: DesktopRuntimeSteerInput): Promise<{ threadId: string; turnId: string }> {
     if (this.shutdownRequested) throw new Error('Codex runtime is shutting down');
     const adapter = await this.adapter();
-    const skill = await this.mentionedSkill(input.rootPath, input.text);
+    const userInput = await this.resolveComposerInput(input.rootPath, input.text, input.threadId);
     const result = requireSuccessfulResult(await adapter.steerTurn({
       correlationId: input.correlationId,
       threadId: input.threadId,
       turnId: input.turnId,
       input: [{ type: 'text', text: routeText(input.targetAgentId,
         input.targetAgentId === P3_COORDINATOR_ID || isP3Specialist(input.targetAgentId)
-          ? `HOST MESSAGE SOURCE: human user, directly adding to the current turn. This is not a message from another agent.\n\n${input.text}` : input.text), text_elements: [] },
-        ...(skill ? [{ type: 'skill', name: skill.name, path: skill.path }] : [])]
+          ? `HOST MESSAGE SOURCE: human user, directly adding to the current turn. This is not a message from another agent.\n\n${userInput.text}` : userInput.text), text_elements: [] },
+        ...(userInput.capability ? [userInput.capability] : [])]
     }), 'steerTurn');
     const threadId = nonEmptyString(result.thread_id);
     const turnId = nonEmptyString(result.turn_id);
@@ -1923,11 +1936,56 @@ export class DesktopCodexService {
     };
   }
 
-  private async mentionedSkill(rootPath: string, text: string): Promise<{ name: string; path: string } | undefined> {
-    const mention = /^\s*\$([\p{L}_][\p{L}\p{N}\p{M}_.:-]*)(?=\s|$)/u.exec(text);
-    if (!mention) return undefined;
-    const catalog = await this.getRoleCapabilities(rootPath).catch(() => null);
-    return catalog?.skills.find(skill => skill.name === mention[1]);
+  private async resolveComposerInput(rootPath: string, text: string, threadId: string) {
+    const selection = readComposerSelection(text);
+    const legacyName = /^\s*\$([\p{L}_][\p{L}\p{N}\p{M}_.:-]*)(?=\s|$)/u.exec(text)?.[1];
+    if (!selection && !legacyName) return { text };
+    const skills = selection?.kind === 'plugin' ? []
+      : (await this.getRoleCapabilities(rootPath).catch(() => null))?.skills ?? [];
+    const relevantSkills = skills.filter(skill => selection
+      ? composerSkillId(rootPath, skill) === selection.id : skill.name === legacyName);
+    const owners = new Set(relevantSkills.flatMap(skill => skill.pluginId ? [skill.pluginId] : []));
+    const plugins = selection?.kind === 'plugin'
+      ? await this.getComposerPlugins(rootPath, threadId, id => composerPluginId(rootPath, id) === selection.id)
+      : owners.size ? await this.getComposerPlugins(rootPath, threadId, id => owners.has(id)) : [];
+    const entries = composerCatalog(rootPath, relevantSkills, plugins);
+    if (!selection) {
+      const matches = entries.filter(entry => entry.input.type === 'skill');
+      return { text, capability: matches.length === 1 ? matches[0].input : undefined };
+    }
+    const found = entries.find(entry => entry.capability.kind === selection.kind && entry.capability.id === selection.id);
+    if (!found) throw new ComposerCapabilityUnavailableError();
+    return { text: selection.text, capability: found.input };
+  }
+
+  async getComposerCapabilities(rootPath: string) {
+    const [role, plugins] = await Promise.all([
+      this.getRoleCapabilities(rootPath).catch(() => null),
+      this.getComposerPlugins(rootPath),
+    ]);
+    return composerCatalog(rootPath, role?.skills ?? [], plugins).map(entry => entry.capability);
+  }
+
+  private async getComposerPlugins(rootPath: string, threadId?: string, matchesPlugin?: (id: string) => boolean): Promise<ComposerPlugin[]> {
+    try {
+      const adapter = await this.adapter();
+      const result = await adapter.listComposerPlugins?.({
+        correlationId: 'composer-plugins-' + randomUUID(), cwd: rootPath, threadId, matchesPlugin,
+      });
+      if (!result?.ok || !Array.isArray(result.plugins)) return [];
+      return result.plugins.flatMap(value => {
+        const plugin = record(value);
+        if (!plugin || typeof plugin.id !== 'string' || !plugin.id
+          || typeof plugin.displayName !== 'string' || !plugin.displayName.trim()
+          || typeof plugin.description !== 'string') return [];
+        return [{
+          id: plugin.id, displayName: plugin.displayName, description: plugin.description,
+          externalAppsReady: plugin.externalAppsReady === true,
+        }];
+      });
+    } catch {
+      return [];
+    }
   }
 
   async generateSkillCues(request: SkillCueRequest, callerSignal: AbortSignal): Promise<unknown> {
@@ -1996,7 +2054,7 @@ export class DesktopCodexService {
   }
 
   async getRoleCapabilities(rootPath: string): Promise<{
-    skills: Array<{ id: string; name: string; path: string; description: string; enabled: true }>;
+    skills: Array<{ id: string; name: string; path: string; description: string; enabled: true; pluginId?: string }>;
     tools: string[];
   }> {
     const adapter = await this.adapter();
@@ -2009,6 +2067,7 @@ export class DesktopCodexService {
         id: item.name,
         name: item.name,
         path: item.path,
+        ...(typeof item.pluginId === 'string' ? { pluginId: item.pluginId } : {}),
         description: typeof item.description === 'string' ? item.description : '',
         enabled: true as const
       };

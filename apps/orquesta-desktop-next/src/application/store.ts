@@ -167,6 +167,9 @@ function displayError(error: unknown): UserMessage {
   if (code === 'project_recent_forget_active') {
     return userMessage('project_recent_forget_active');
   }
+  if (code === 'COMPOSER_CAPABILITY_UNAVAILABLE') {
+    return userMessage('composer_capability_unavailable');
+  }
   if (code.startsWith('dispatch_')) {
     return userMessage('dispatch_state_unknown');
   }
@@ -1944,6 +1947,11 @@ export class ApplicationStore {
         this.#set({ attachmentRemovalPending: false, error: displayError(error) });
       }
     }
+  }
+
+  async refreshComposerCapabilities(): Promise<void> {
+    const guard = this.#guard();
+    if (guard) await this.#client.readSnapshot(guard.authority, { refreshComposerCapabilities: true }).catch(() => undefined);
   }
 
   async sendMessage(): Promise<void> {

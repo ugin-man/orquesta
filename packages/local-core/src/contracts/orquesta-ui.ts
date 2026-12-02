@@ -1,3 +1,5 @@
+import type { ComposerCapability } from "../shared/composer-capability";
+
 export type EvidenceLevel = 'proven' | 'reported' | 'inferred' | 'unknown';
 export type AgentUiStatus =
   | 'working'
@@ -422,7 +424,7 @@ export interface ProjectMapUiSnapshot {
 
 export interface OrquestaUiSnapshot {
   project: ProjectUiModel;
-  availableSkills?: Array<{ id: string; name: string; description: string; enabled: true; cues?: string[] }>;
+  availableComposerCapabilities?: ComposerCapability[];
   participants: ProjectParticipantUiModel[];
   agents: AgentUiModel[];
   tasks: TaskUiModel[];

@@ -1,5 +1,6 @@
 export type SimpleUserMessageId =
   | 'generic_failure'
+  | 'composer_capability_unavailable'
   | 'project_name_invalid'
   | 'project_metadata_directory_selected'
   | 'project_recent_forget_active'

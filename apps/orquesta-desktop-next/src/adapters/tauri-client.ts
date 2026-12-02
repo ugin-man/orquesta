@@ -462,8 +462,8 @@ export class TauriDesktopClient implements DesktopClient {
     return this.#acceptStatus(status) ?? this.#status ?? status;
   }
 
-  async readSnapshot(authority: RuntimeAuthority): Promise<WorkspaceSnapshot> {
-    const result = await this.#runtimeCall(authority, 'repository.get-snapshot', {});
+  async readSnapshot(authority: RuntimeAuthority, options?: { refreshComposerCapabilities?: boolean }): Promise<WorkspaceSnapshot> {
+    const result = await this.#runtimeCall(authority, 'repository.get-snapshot', options ?? {});
     return parseWorkspaceSnapshot(result);
   }
 

@@ -13,6 +13,9 @@ test("pins the generated App Server v2 lifecycle subset", () => {
   assert.deepEqual(Object.keys(schema.client_requests), [
     "thread/settings/update",
     "skills/list",
+    "plugin/installed",
+    "plugin/read",
+    "app/installed",
     "config/read",
     "initialize",
     "account/read",

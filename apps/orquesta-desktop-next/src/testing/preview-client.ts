@@ -662,7 +662,7 @@ export class PreviewDesktopClient implements DesktopClient {
     return clone(this.#status);
   }
 
-  async readSnapshot(_authority: RuntimeAuthority): Promise<WorkspaceSnapshot> {
+  async readSnapshot(_authority: RuntimeAuthority, _options?: { refreshComposerCapabilities?: boolean }): Promise<WorkspaceSnapshot> {
     if (!this.#snapshot) throw new Error('No project is active.');
     return clone(this.#snapshot);
   }

@@ -16,6 +16,7 @@ export type UserLocale = 'ja' | 'en';
 type LocalizedCopy = Readonly<{ ja: string; en: string }>;
 
 const USER_MESSAGE_COPY: Readonly<Record<SimpleUserMessageId, LocalizedCopy>> = {
+  composer_capability_unavailable: { ja: '選んだ機能は現在この会話で利用できません。機能を外すか、利用できる状態にしてから送信してください。', en: 'The selected capability is unavailable in this conversation. Remove it or restore access before sending.' },
   generic_failure: { ja: '処理を完了できませんでした。状態を更新して、もう一度お試しください。', en: 'The operation could not be completed. Refresh the project and try again.' },
   project_name_invalid: { ja: 'このプロジェクト名は使えません。別の名前を入力してください。', en: 'That project name cannot be used. Choose another name.' },
   project_metadata_directory_selected: { ja: '「.orquesta」は管理用フォルダです。一つ上のプロジェクトフォルダを選んでください。', en: '“.orquesta” is a metadata folder. Select its parent project folder.' },

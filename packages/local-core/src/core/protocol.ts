@@ -158,6 +158,7 @@ export interface RepositorySelectRequest {
 export interface RepositorySnapshotRequest {
   type: 'repository.get-snapshot';
   correlationId: string;
+  refreshComposerCapabilities?: boolean;
 }
 
 export interface BusinessWorkOrdersReadRequest {
@@ -699,7 +700,8 @@ export function isCoreRequest(value: unknown): value is CoreRequest {
       && (value.launchContext === undefined || isRuntimeLaunchContext(value.launchContext));
   }
   if (value.type === 'repository.get-snapshot') {
-    return isCorrelationId(value.correlationId);
+    return isCorrelationId(value.correlationId)
+      && (value.refreshComposerCapabilities === undefined || typeof value.refreshComposerCapabilities === 'boolean');
   }
   if (value.type === 'business.work-orders.read') {
     const consumer = isRecord(value.consumer) ? value.consumer : null;

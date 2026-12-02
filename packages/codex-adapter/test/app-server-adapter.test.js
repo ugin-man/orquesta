@@ -617,6 +617,53 @@ test("runtime tool inventory exposes server names only, never configuration secr
   await adapter.shutdown({ correlationId: 'shutdown-config' });
 });
 
+test("discovers installed plugins and requires callable connections for external apps", async () => {
+  const process = new FakeAppServerProcess();
+  attachSuccessfulServer(process);
+  const entries = [
+    { name: "local", installed: true, enabled: true },
+    { name: "connected", installed: true, enabled: true },
+    { name: "disconnected", installed: true, enabled: true },
+    { name: "mcp", installed: true, enabled: true },
+    { name: "public", installed: false, enabled: true },
+    { name: "disabled", installed: true, enabled: false },
+    { name: "managed", installed: true, enabled: true, availability: "DISABLED_BY_ADMIN" },
+  ].map(plugin => ({ ...plugin, id: plugin.name + "@market" }));
+  process.on("clientMessage", message => {
+    if (message.method === "plugin/installed") {
+      process.send({ id: message.id, result: { marketplaces: [{ name: "market", plugins: entries }] } });
+    }
+    if (message.method === "plugin/read") {
+      const name = message.params.pluginName;
+      process.send({ id: message.id, result: { plugin: {
+        summary: entries.find(plugin => plugin.name === name),
+        apps: ["connected", "disconnected"].includes(name) ? [{ id: name }] : [],
+        mcpServers: name === "mcp" ? ["external-server"] : [],
+      } } });
+    }
+    if (message.method === "app/installed") {
+      process.send({ id: message.id, result: { apps: [
+        { id: "connected", enabled: true, callable: true },
+        { id: "disconnected", enabled: true, callable: false },
+      ] } });
+    }
+  });
+  const adapter = createAppServerAdapter({ resolveRuntime: () => bundledRuntime(), spawnProcess: () => process });
+  const result = await adapter.listComposerPlugins({ correlationId: "plugin-catalog", cwd: "C:/repo", threadId: "thread-calendar" });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.plugins.map(plugin => [plugin.id, plugin.externalAppsReady]), [
+    ["local@market", false], ["connected@market", true],
+  ]);
+  assert.deepEqual(process.clientMessages.find(message => message.method === "plugin/installed").params, { cwds: ["C:/repo"] });
+  assert.deepEqual(process.clientMessages.filter(message => message.method === "app/installed").map(message => message.params), [
+    { threadId: "thread-calendar", forceRefresh: true },
+  ]);
+  assert.deepEqual(process.clientMessages.filter(message => message.method === "plugin/read").map(message => message.params.pluginName), [
+    "local", "connected", "disconnected", "mcp",
+  ]);
+  await adapter.shutdown({ correlationId: "plugin-catalog-shutdown" });
+});
+
 test("shutdown completes without resolving or spawning a runtime when never started", async () => {
   let resolveCalls = 0;
   let spawnCalls = 0;
