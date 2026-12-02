@@ -607,7 +607,7 @@ function MapView({
       <div className={`map-route-stage${mapLayer === 'agents' && inspectedAgent ? ' has-map-inspector' : ''}`}>
         <h1 id="map-route-title" className="sr-only">ORQUESTA MAP</h1>
         {mapLayer === 'project' ? <ProjectMapPanel key={snapshot.project.id} snapshot={snapshot} locale={locale}
-          requests={requests.items} plansLoading={requests.loading} plansUnavailable={Boolean(requests.error)}
+          requests={requests.items} requestsVerified={requests.verified} plansLoading={requests.loading} plansUnavailable={Boolean(requests.error)}
           fileSearch={fileSearch} onFindFile={setFileSearch} onClearFileSearch={() => setFileSearch(undefined)}
           recordTarget={focusedRecord} onOpenConversation={onOpenConversation}
           observation={<LucaProjectObservation key={JSON.stringify([snapshot.project.id, snapshot.project.rootPath])} snapshot={snapshot} store={store} locale={locale}

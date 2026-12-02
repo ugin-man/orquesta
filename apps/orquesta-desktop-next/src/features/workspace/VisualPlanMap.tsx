@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import { ArrowRight, Box, CircleDot, GitBranch, GitMerge, ListFilter, Target } from 'lucide-react';
 import type { AssistantRequestItem, ProjectActivityEntry, WorkspaceSnapshot } from '../../domain/models';
 import { uiStateCopy } from '../../presentation/user-copy';
-import { AssignmentPlan } from './AssignmentPlan';
+import { AssignmentPlan, assignmentActivityCopy, currentAssignmentActivity, requestInFlight } from './AssignmentPlan';
 import { EvidenceList, WorkEvidence } from './WorkEvidence';
 import { buildVisualPlan, lanes, planNeighborhood, recordNodeId, type PlanEdge, type PlanNode } from './visual-plan-model';
 import './visual-plan-map.css';
@@ -53,14 +53,35 @@ const relationLabels = {
 const NODE_LIMIT = 24;
 const PICKER_LIMIT = 60;
 
-function nodeStatus(node: PlanNode) {
+function nodeStatus(node: PlanNode, verified: boolean) {
+  const phase = (status?: string) => status === 'reviewing' ? 'review' : status === 'revising' ? 'revision' : 'work';
+  const copyFor = (activity: ReturnType<typeof currentAssignmentActivity>, state: ReturnType<typeof phase> | 'plan') => activity && ({
+    ja: assignmentActivityCopy(activity, state, true), en: assignmentActivityCopy(activity, state, false),
+    tone: activity === 'running' ? 'active' : 'pending',
+  });
+  if (node.kind === 'step' && node.evidence && ['queued', 'preparing', 'working', 'revising', 'reviewing', 'unknown'].includes(node.evidence.status)) {
+    const step = node.evidence;
+    const activity = step.activity ?? (['queued', 'preparing'].includes(step.status) ? 'queued' : 'unconfirmed');
+    return copyFor(currentAssignmentActivity(activity, verified), step.activityOwner === 'coordinator' ? 'review' : phase(step.status));
+  }
+  if ((node.kind === 'request' || node.kind === 'task') && node.request && requestInFlight(node.request)) {
+    const { planning, execution } = node.request;
+    const inFlight = execution?.stepProgress?.steps.filter(step =>
+      ['queued', 'preparing', 'working', 'revising', 'reviewing', 'unknown'].includes(step.status));
+    const step = inFlight?.find(step => step.activity === 'running') ?? inFlight?.find(step => step.activity && step.activity !== 'queued');
+    const activity = step?.activity ?? execution?.activity ?? (!execution ? planning?.activity : undefined)
+      ?? (['working', 'reviewing', 'revising', 'unknown'].includes(execution?.state ?? node.status ?? '') ? 'unconfirmed' : 'queued');
+    return copyFor(currentAssignmentActivity(activity, verified),
+      step?.activityOwner === 'coordinator' || execution?.activityOwner === 'coordinator' ? 'review'
+        : execution ? phase(step?.status ?? execution.state) : planning?.state === 'ready' && !planning.activity ? 'work' : 'plan');
+  }
   const state = node.status;
   const copy = state && statuses[state];
   return copy || (state ? { ja: uiStateCopy(state, 'ja'), en: uiStateCopy(state, 'en') } : undefined);
 }
 
-function BranchDiagram({ nodes, edges, selected, superseded, locale, onSelect }: {
-  nodes: PlanNode[]; edges: PlanEdge[]; selected: string; superseded: ReadonlySet<string>; locale: Locale; onSelect(id: string): void;
+function BranchDiagram({ nodes, edges, selected, superseded, locale, verified, onSelect }: {
+  nodes: PlanNode[]; edges: PlanEdge[]; selected: string; superseded: ReadonlySet<string>; locale: Locale; verified: boolean; onSelect(id: string): void;
 }) {
   const diagram = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -143,7 +164,7 @@ function BranchDiagram({ nodes, edges, selected, superseded, locale, onSelect }:
         return <section className="visual-plan-lane" key={lane} aria-label={laneLabels[lane][locale]}>
           <h3><Icon aria-hidden="true" />{laneLabels[lane][locale]}</h3>
           <ul>{entries.map(node => {
-            const status = nodeStatus(node);
+            const status = nodeStatus(node, verified);
             const replaced = superseded.has(node.id);
             return <li key={node.id}>
               <button type="button" className="visual-plan-node" aria-pressed={node.id === selected} title={node.title}
@@ -164,6 +185,7 @@ function BranchDiagram({ nodes, edges, selected, superseded, locale, onSelect }:
 interface Props {
   snapshot: WorkspaceSnapshot;
   requests: AssistantRequestItem[];
+  requestsVerified: boolean;
   locale: Locale;
   recordTarget?: { id: string };
   visible: boolean;
@@ -172,7 +194,7 @@ interface Props {
   onOpenConversation?(agentId: string, source: string): void;
 }
 
-export function VisualPlanMap({ snapshot, requests, locale, recordTarget, visible, renderRecord, onFindFile, onOpenConversation }: Props) {
+export function VisualPlanMap({ snapshot, requests, requestsVerified, locale, recordTarget, visible, renderRecord, onFindFile, onOpenConversation }: Props) {
   const ja = locale === 'ja';
   const activities = snapshot.projectMap?.activities;
   const plan = useMemo(() => buildVisualPlan(activities ?? [], requests, snapshot.tasks), [activities, requests, snapshot.tasks]);
@@ -221,7 +243,7 @@ export function VisualPlanMap({ snapshot, requests, locale, recordTarget, visibl
   const dense = neighborhood.edges.length > 48;
   const visibleEdges = dense ? neighborhood.edges.filter(edge => edge.from === selected.id || edge.to === selected.id) : neighborhood.edges;
   const visibleKinds = new Set(visibleEdges.map(edge => edge.kind));
-  const status = nodeStatus(selected)?.[locale];
+  const status = nodeStatus(selected, requestsVerified)?.[locale];
   const selectedEdges = plan.neighbors.get(selected.id) ?? [];
 
   return <div className="visual-plan-layout">
@@ -238,7 +260,7 @@ export function VisualPlanMap({ snapshot, requests, locale, recordTarget, visibl
             onChange={event => focusNode(event.target.value)}>
             <option value="" disabled>{picker.length ? (ja ? '記録を選ぶ' : 'Choose a record') : (ja ? '一致する記録がありません' : 'No matching records')}</option>
             {picker.slice(0, PICKER_LIMIT).map(node => <option value={node.id} key={node.id}>{node.title} · {plan.superseded.has(node.id)
-              ? statuses.superseded[locale] : nodeStatus(node)?.[locale] ?? laneLabels[node.lane][locale]}</option>)}
+              ? statuses.superseded[locale] : nodeStatus(node, requestsVerified)?.[locale] ?? laneLabels[node.lane][locale]}</option>)}
           </select>
           {picker.length > PICKER_LIMIT && <small>{ja ? '記録名で絞り込むと、さらに探せます。' : 'Filter by name to find more records.'}</small>}
         </div>
@@ -250,7 +272,7 @@ export function VisualPlanMap({ snapshot, requests, locale, recordTarget, visibl
       </ul>}
       {dense && <p className="visual-plan-scope">{ja ? '選択した記録につながる線を表示しています。' : 'Showing lines for the selected record.'}</p>}
       <BranchDiagram nodes={neighborhood.nodes} edges={visibleEdges} selected={selected.id} superseded={plan.superseded}
-        locale={locale} onSelect={selectNode} />
+        locale={locale} verified={requestsVerified} onSelect={selectNode} />
       {neighborhood.total > NODE_LIMIT && <p className="visual-plan-scope">{ja
         ? `関連 ${neighborhood.total} 件のうち近い ${NODE_LIMIT} 件を表示。詳細から別の記録を中心にできます。`
         : `Showing the nearest ${NODE_LIMIT} of ${neighborhood.total} linked records. Recenter from the details to keep exploring.`}</p>}
@@ -267,7 +289,7 @@ export function VisualPlanMap({ snapshot, requests, locale, recordTarget, visibl
           {selected.kind === 'request' && <>
             {selected.request.scope && <p>{selected.request.scope}</p>}
             {selected.request.decisions && <p>{selected.request.decisions}</p>}
-            {selected.request.planning?.requestRevision === selected.request.revision && <AssignmentPlan item={selected.request} ja={ja} onOpenArtifact={onFindFile} />}
+            {selected.request.planning?.requestRevision === selected.request.revision && <AssignmentPlan item={selected.request} ja={ja} onOpenArtifact={onFindFile} verified={requestsVerified} />}
             {selected.request.execution && selected.request.planning?.requestRevision !== selected.request.revision &&
               <WorkEvidence work={selected.request.execution} ja={ja} onOpenArtifact={onFindFile} />}
             {onOpenConversation && selected.request.sourceMessageId && <button type="button"

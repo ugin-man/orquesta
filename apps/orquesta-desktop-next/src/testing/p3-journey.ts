@@ -2,7 +2,7 @@ import { aggregateStepEvidence } from '../../../../packages/local-core/src/contr
 import {
   P3_ASSISTANT_ID, P3_COORDINATOR_ID,
   type AgentSummary, type AssignmentArtifactRef, type AssignmentArtifactPreview, type AssistantRequestItem, type ConversationMessage,
-  type DispatchSendResult, type WorkspaceSnapshot,
+  type DispatchSendResult, type ProjectActivityEntry, type WorkspaceSnapshot,
 } from '../domain/models';
 import type { SendMessageInput } from '../ports/desktop-client';
 
@@ -32,6 +32,16 @@ const checks = ['サンプル4行を確認：追加2件、更新1件、エラー
 const reviewedSummary = '保存前に4行の内訳を確認できました。重複メールの1行はエラーです。';
 const previewMarker = 'BROWSER PREVIEW';
 const seedMessageId = 'preview-csv-scope';
+const earlierDecisionId = 'preview-csv-earlier-decision';
+const trialId = 'preview-csv-validation-trial';
+const decisionId = 'preview-csv-adopted-decision';
+const earlierMessageId = 'preview-csv-earlier-policy';
+const earlierDate = '2026-07-07T09:30:00.000Z';
+const earlierPolicy = '重複メールは警告にし、取り込みを続ける方針にしました。';
+const earlierDecision: ProjectActivityEntry = {
+  id: earlierDecisionId, kind: 'decision', title: '重複メールを警告にする方針', createdAt: earlierDate,
+  details: earlierPolicy, actor: P3_ASSISTANT_ID, source: earlierMessageId, evidenceRefs: [], links: [], planStatus: null, supersedes: [],
+};
 
 function message(id: string, targetAgentId: string, role: 'user' | 'agent', text: string, at = createdAt): ConversationMessage {
   return { id, targetAgentId, role, text, createdAt: at, authorLabel: role === 'user' ? 'You' : 'Preview', evidenceLabel: previewMarker };
@@ -58,6 +68,7 @@ export class P3Journey {
   }
   readonly messages = new Map<string, ConversationMessage[]>([
     [P3_ASSISTANT_ID, [
+      message(earlierMessageId, P3_ASSISTANT_ID, 'agent', earlierPolicy, earlierDate),
       message(seedMessageId, P3_ASSISTANT_ID, 'user', '顧客CSVを保存する前に、重複メールの扱いを確認したい。'),
       message('preview-csv-reply', P3_ASSISTANT_ID, 'agent',
         '重複メールをエラーの内訳に出しましょう。このブラウザプレビューでは、相談・委任・結果をサンプルで試せます。「この内容で依頼します」と送ると、保存前チェックのサンプルが始まります。', '2026-08-10T08:42:01.000Z'),
@@ -79,6 +90,17 @@ export class P3Journey {
       agent('p3-specialist-000000000003-1', 'データ仕様担当', 'specialist', '取り込み形式の仕様'),
       ...base.agents.filter(item => ['orquesta-admin', 'user-support'].includes(item.id)),
     ];
+    const completed = this.#elapsed >= resultAfter;
+    const activities: ProjectActivityEntry[] = [earlierDecision];
+    if (completed) activities.push(
+      { id: trialId, kind: 'trial', title: 'サンプル4行で重複エラーを試す',
+        details: reviewedSummary, actor: implementationId, source: null,
+        evidenceRefs: [sampleArtifact.path], links: [], planStatus: 'verified', supersedes: [], related: [earlierDecisionId] },
+      { id: decisionId, kind: 'decision', title: '重複メールを保存前エラーにする方針',
+        details: 'サンプルで重複行を特定できたため、エラー表示を採用する。', actor: P3_ASSISTANT_ID,
+        source: this.#sourceMessageId, evidenceRefs: [sampleArtifact.path], links: [],
+        planStatus: null, supersedes: [earlierDecisionId], adopts: [trialId] },
+    );
     const active = this.disconnected ? [] : working ? [agents[2], agents[3]] : reviewing ? [agents[1]] : [];
     for (const worker of active) Object.assign(worker, { status: 'working', currentTaskTitle: requestTitle });
     return {
@@ -88,9 +110,23 @@ export class P3Journey {
       agents,
       tasks: [], attention: [], phases: [], recentEvents: [], inspectionRuns: [],
       projectMap: {
-        files: this.#elapsed >= resultAfter ? [{ path: sampleArtifact.path, kind: 'file' }] : [],
-        activities: [],
+        files: completed ? [{ path: sampleArtifact.path, kind: 'file' }] : [],
+        activities,
       },
+      ...(completed ? { projectInsight: {
+        id: 'd'.repeat(64),
+        ja: {
+          title: '重複メールの旧方針と今回の試行を確認',
+          whyNow: '以前は警告として扱う方針でした。今回のサンプルでは保存前のエラーで重複行が見つかりました。',
+          question: '旧方針と試行結果を踏まえて、他の取り込み経路も同じ判定にそろえますか？',
+        },
+        en: {
+          title: 'Review the earlier duplicate-email policy',
+          whyNow: 'The older policy used a warning. The new sample found the duplicate before saving by treating it as an error.',
+          question: 'Should other import paths apply the same validation?',
+        },
+        evidence: [{ kind: 'record', recordId: earlierDecisionId }, { kind: 'record', recordId: trialId }],
+      } } : {}),
     };
   }
 

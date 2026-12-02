@@ -10,6 +10,7 @@ interface ProjectMapPanelProps {
   locale: 'ja' | 'en';
   requests?: AssistantRequestItem[];
   plansLoading?: boolean;
+  requestsVerified?: boolean;
   plansUnavailable?: boolean;
   observation?: ReactNode;
   fileSearch?: string;
@@ -98,7 +99,7 @@ function ActivityCard({ entry, labels, actor, locale, backlinks, onFindFile, onS
 
 const noRequests: AssistantRequestItem[] = [];
 
-export function ProjectMapPanel({ snapshot, locale, requests = noRequests, plansLoading, plansUnavailable, observation,
+export function ProjectMapPanel({ snapshot, locale, requests = noRequests, plansLoading, plansUnavailable, requestsVerified = true, observation,
   fileSearch, onClearFileSearch, onFindFile, recordTarget, onOpenConversation }: ProjectMapPanelProps) {
   const [mode, setMode] = useState<'map' | 'records'>(fileSearch ? 'records' : 'map');
   useEffect(() => { if (fileSearch) setMode('records'); }, [fileSearch]);
@@ -153,7 +154,7 @@ export function ProjectMapPanel({ snapshot, locale, requests = noRequests, plans
         : <div className="project-plan-list">
         {planRecords.map(entry => card(entry))}
         {confirmed.map(item => <article key={item.id}><h3>{item.title}</h3>
-          {item.planning ? <AssignmentPlan item={item} ja={ja} /> : <p>{ja ? '依頼受付済み' : 'Request received'}</p>}
+          {item.planning ? <AssignmentPlan item={item} ja={ja} verified={requestsVerified} onOpenArtifact={openFile} /> : <p>{ja ? '依頼受付済み' : 'Request received'}</p>}
         </article>)}
         {snapshot.phases.map((phase) => <article key={phase.id}><span>{phase.status}</span><h3>{phase.title}</h3>{phase.summary && <p>{phase.summary}</p>}<small>{phase.completedItemCount}/{phase.itemCount}</small></article>)}
         {snapshot.tasks.map((task) => <article key={task.id} className="is-task"><span>{task.state}</span><h3>{task.title}</h3>{task.progressSummary && <p>{task.progressSummary}</p>}</article>)}
@@ -190,7 +191,7 @@ export function ProjectMapPanel({ snapshot, locale, requests = noRequests, plans
     <div>{observation}</div>
     <div hidden={mode !== 'map'} className="project-map-visual-content">
       {plansUnavailable && <p className="visual-plan-scope" role="status">{ja ? '依頼の計画を取得できませんでした。' : 'The request plans could not be loaded.'}</p>}
-      <VisualPlanMap snapshot={snapshot} requests={requests} locale={locale} recordTarget={recordTarget} visible={mode === 'map'}
+      <VisualPlanMap snapshot={snapshot} requests={requests} requestsVerified={requestsVerified} locale={locale} recordTarget={recordTarget} visible={mode === 'map'}
         renderRecord={card} onFindFile={openFile} onOpenConversation={onOpenConversation} />
     </div>
     {records}

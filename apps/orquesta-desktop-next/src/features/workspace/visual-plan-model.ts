@@ -9,7 +9,7 @@ export type PlanNode = PlanNodeBase & (
   | { kind: 'record'; record: ProjectActivityEntry }
   | { kind: 'request'; request: AssistantRequestItem }
   | { kind: 'step'; request: AssistantRequestItem; description?: string; evidence?: Step }
-  | { kind: 'task'; task: TaskSummary }
+  | { kind: 'task'; task: TaskSummary; request?: AssistantRequestItem }
 );
 export type PlanEdge = { from: string; to: string; kind: 'related' | 'adopts' | 'supersedes' | 'contains' | 'requires' };
 export const recordNodeId = (id: string) => JSON.stringify(['record', id]);
@@ -83,7 +83,7 @@ export function buildVisualPlan(activities: readonly ProjectActivityEntry[], req
       if (!task) continue;
       representedTasks.add(task.id);
       const key = JSON.stringify(['request-task', request.id, task.id]);
-      nodes.set(key, { id: key, title: task.title, kind: 'task', lane: 'progress', status: task.state, task });
+      nodes.set(key, { id: key, title: task.title, kind: 'task', lane: 'progress', status: task.state, task, request });
       edges.push({ from: id, to: key, kind: 'contains' });
     }
   }

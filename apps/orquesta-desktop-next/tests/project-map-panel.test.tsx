@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { LucaProjectObservation } from '../src/features/workspace/LucaProjectObservation';
 import { ProjectMapPanel } from '../src/features/workspace/ProjectMapPanel';
+import { P3Journey, PREVIEW_WORK_START_MS } from '../src/testing/p3-journey';
 import { previewSnapshot } from '../src/testing/preview-client';
 
 afterEach(cleanup);
@@ -72,6 +73,26 @@ describe('ProjectMapPanel', () => {
     fireEvent.click(within(direction).getByRole('button', { name: 'src/map.tsx' }));
     expect(onFindFile).toHaveBeenCalledWith('src/map.tsx');
     expect(within(records).getByRole('link', { name: /Review/ })).toHaveAttribute('href', 'https://example.test/review');
+  });
+
+  test('uses current turn evidence for map nodes and preserves the plan when connection evidence is stale', () => {
+    const journey = new P3Journey();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
+    try {
+      journey.send({ text: 'この内容で依頼します', targetAgentId: 'p3-assistant' } as Parameters<P3Journey['send']>[0]);
+      clock.mockReturnValue(PREVIEW_WORK_START_MS);
+      const snapshot = journey.snapshot(previewSnapshot);
+      const requests = journey.requests();
+      const view = render(<ProjectMapPanel snapshot={snapshot} locale="en" requests={requests} requestsVerified />);
+      const graph = screen.getByRole('region', { name: 'Plan relationships' });
+      expect(within(graph).getAllByRole('button', { name: /Working/ })).toHaveLength(3);
+      view.rerender(<ProjectMapPanel snapshot={snapshot} locale="en" requests={requests} requestsVerified={false} />);
+      expect(within(graph).queryByRole('button', { name: /Working/ })).toBeNull();
+      expect(within(graph).getAllByRole('button', { name: /Checking execution status/ })).toHaveLength(3);
+      expect(within(screen.getByRole('complementary', { name: 'Selected record' })).getByRole('heading', { name: '顧客CSVの保存前チェック' })).toBeInTheDocument();
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test('states when the read seam has not supplied inventory or ledger entries', () => {
