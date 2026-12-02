@@ -7,21 +7,29 @@ import { previewSnapshot } from '../src/testing/preview-client';
 
 describe('ProjectMapPanel', () => {
   test('keeps plan work, actual files, and durable records in separate regions', () => {
+    const onFindFile = vi.fn();
     const snapshot = {
       ...previewSnapshot,
       projectMap: {
         files: [{ path: 'src/map.tsx', kind: 'file' as const }],
         activities: [{
           id: 'direction-2', kind: 'decision', title: 'Selected direction', source: 'review', actor: 'owner',
-          evidenceRefs: ['evidence-7'], links: [{ label: 'Review', href: 'https://example.test/review' }],
+          evidenceRefs: ['src/map.tsx'], links: [{ label: 'Review', href: 'https://example.test/review' }],
           planStatus: 'agreed', supersedes: ['trial-1', 'imported-ref'],
+          related: ['plan-1'], adopts: ['trial-2'], details: 'Depth keeps overlapping objects distinguishable.',
         }, {
           id: 'trial-1', kind: 'trial', title: 'Try a 2D world', source: null, actor: null,
           evidenceRefs: [], links: [], planStatus: null, supersedes: [],
+        }, {
+          id: 'trial-2', kind: 'trial', title: 'Try a depth view', source: null, actor: null,
+          evidenceRefs: [], links: [], planStatus: null, supersedes: [],
+        }, {
+          id: 'plan-1', kind: 'plan', title: 'Inspect clusters', source: null, actor: null,
+          evidenceRefs: [], links: [], planStatus: 'idea', supersedes: [],
         }],
       },
     };
-    render(<ProjectMapPanel snapshot={snapshot} locale="en" requests={[{
+    render(<ProjectMapPanel snapshot={snapshot} locale="en" onFindFile={onFindFile} requests={[{
       id: 'draft', revision: 1, status: 'draft', title: 'Camera design discussion', scope: 'Camera direction',
       decisions: 'Keep the fixed camera.', openQuestions: '', targetFlow: '', sourceMessageId: 'human-camera',
       authorizationQuote: null, updatedAt: '', executionState: 'not_dispatched',
@@ -35,11 +43,21 @@ describe('ProjectMapPanel', () => {
     expect(folder).toHaveAttribute('aria-expanded', 'false');
     fireEvent.click(folder);
     expect(within(files).getByTitle('src/map.tsx')).toHaveTextContent('map.tsx');
-    expect(within(records).getByText('Selected direction')).toBeInTheDocument();
+    expect(within(records).getByRole('heading', { name: 'Selected direction' })).toBeInTheDocument();
     expect(within(records).getByText('Keep the fixed camera.')).toBeInTheDocument();
     expect(within(plan).queryByText('Camera design discussion')).toBeNull();
     expect(within(records).getByRole('link', { name: 'Try a 2D world' })).toHaveAttribute('href', '#project-record-trial-1');
     expect(within(records).getByText('imported-ref')).toBeInTheDocument();
+    expect(within(plan).getByText('Idea')).toBeInTheDocument();
+    expect(within(plan).getByRole('link', { name: 'Selected direction' })).toHaveAttribute('href', '#project-record-direction-2');
+    expect(within(records).getByRole('link', { name: 'Inspect clusters (Idea)' })).toHaveAttribute('href', '#project-record-plan-1');
+    expect(within(records).getByText('Superseded')).toBeInTheDocument();
+    expect(within(records).getByRole('link', { name: 'Try a depth view' })).toHaveAttribute('href', '#project-record-trial-2');
+    const direction = within(records).getByRole('heading', { name: 'Selected direction' }).closest('article')!;
+    expect(within(direction).getByText('Depth keeps overlapping objects distinguishable.')).toBeInTheDocument();
+    fireEvent.click(within(direction).getByText('Show sources'));
+    fireEvent.click(within(direction).getByRole('button', { name: 'src/map.tsx' }));
+    expect(onFindFile).toHaveBeenCalledWith('src/map.tsx');
     expect(within(records).getByRole('link', { name: /Review/ })).toHaveAttribute('href', 'https://example.test/review');
   });
 

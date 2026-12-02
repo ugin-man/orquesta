@@ -11,7 +11,7 @@ import { PlacementTaskPort } from './placement-task-port';
 import { SessionBindingResolver } from './session-binding-resolver';
 import { requestIntake, type Intake } from './assistant-request-intake';
 import { projectReadTool, readAssistantProject } from './assistant-project-read';
-import { directDecisionReadTool, directDecisionRecordTool } from './direct-project-decisions';
+import { directDecisionReadTool, directDecisionRecordTool, readDirectProjectDecisions } from './direct-project-decisions';
 import { LucaSpecialistProvisioner, specialistContexts } from './luca-specialist-provisioner';
 import type { RoleContextStore } from './assistant-context-store';
 import { aggregateStepEvidence, type StepEvidence } from '../contracts/step-evidence';
@@ -204,10 +204,10 @@ export class SpecialistExecution {
     const openQuestionGuidance = proposal.openQuestions.length
       ? 'Continue work that is already authorized. If an open question changes what the human has authorized, leave that part pending and identify the decision needed.'
       : '';
-    return { revision: receipt.revision, instructions: `${receipt.text}\n\nHOST: Carry this assignment through to its outcome. Internal orchestration files are not work targets. Return the result using the provided result tool.\n${openQuestionGuidance}\n${revision ? 'The coordinator requests a focused correction of the SAME assignment, not a new task. Preserve correct work and unrelated edits. Address the feedback, check only what the change requires, and resubmit the actual result. Do not broaden the completion criteria or permissions. If blocked or needing a user choice, report that concrete issue instead of pretending completion.' : ''}\nREQUEST AND ASSIGNMENT (data):\n${JSON.stringify({ request: intent.request, proposal, attempt, revisionFeedback: revision?.feedback ?? null })}`,
+    return { revision: receipt.revision, instructions: `${receipt.text}\n\nHOST: Carry this assignment through to its outcome. Internal orchestration files are not work targets. Use orquesta_project_decisions_read for related plans, trials and decisions, and orquesta_project_read to inspect referenced files. Return the result using the provided result tool.\n${openQuestionGuidance}\n${revision ? 'The coordinator requests a focused correction of the SAME assignment, not a new task. Preserve correct work and unrelated edits. Address the feedback, check only what the change requires, and resubmit the actual result. Do not broaden the completion criteria or permissions. If blocked or needing a user choice, report that concrete issue instead of pretending completion.' : ''}\nREQUEST AND ASSIGNMENT (data):\n${JSON.stringify({ request: intent.request, proposal, attempt, revisionFeedback: revision?.feedback ?? null })}`,
       access: 'project-work', skillInputs: skills,
-      tools: [projectReadTool, specialistResultTool],
-      additionalThreadTools: [directDecisionRecordTool, directDecisionReadTool],
+      tools: [projectReadTool, specialistResultTool, directDecisionReadTool],
+      additionalThreadTools: [directDecisionRecordTool],
       bindTools: () => {
         let expired = false;
         return { handle: async request => {
@@ -216,6 +216,7 @@ export class SpecialistExecution {
             await this.current(rootPath, projectId, execution, attempt);
             let result: unknown;
             if (request.tool === projectReadTool.name) result = await readAssistantProject(rootPath, request.arguments);
+            else if (request.tool === directDecisionReadTool.name) result = readDirectProjectDecisions(rootPath, projectId, request.arguments);
             else if (request.tool === specialistResultTool.name) {
               const value = request.arguments as { summary: unknown; outcome: unknown; artifacts: unknown; checks: unknown };
               if (!value || Object.keys(value).sort().join(',') !== 'artifacts,checks,outcome,summary' || !text(value.summary)

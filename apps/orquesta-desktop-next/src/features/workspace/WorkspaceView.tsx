@@ -574,7 +574,7 @@ function MapView({
         <h1 id="map-route-title" className="sr-only">ORQUESTA MAP</h1>
         {mapLayer === 'project' ? <ProjectMapPanel key={snapshot.project.id} snapshot={snapshot} locale={locale}
           requests={requests.items} plansLoading={requests.loading} plansUnavailable={Boolean(requests.error)}
-          fileSearch={fileSearch} onClearFileSearch={() => setFileSearch(undefined)}
+          fileSearch={fileSearch} onFindFile={setFileSearch} onClearFileSearch={() => setFileSearch(undefined)}
           observation={<LucaProjectObservation key={snapshot.project.id} snapshot={snapshot} store={store} locale={locale} />}
         /> : <OrquestaMap
           key={snapshot.project.id}

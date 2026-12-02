@@ -27,16 +27,23 @@ export class ActiveHumanMessages {
   }
 }
 
-interface Decision {
+const planStatuses = ['idea', 'in_progress', 'partial', 'verified'] as const;
+type PlanStatus = typeof planStatuses[number];
+type ActivityKind = 'decision' | 'trial' | 'plan';
+type Relationship = 'supersedes' | 'adopts' | 'related';
+
+interface ProjectMapRecord {
   id: string;
-  kind: 'decision' | 'trial';
+  kind: ActivityKind;
+  details?: string;
+  plan_status?: PlanStatus;
   title: string;
   project_id: string;
   author: { agent_id: string };
   source: { speaker: 'human'; message_ref: string; conversation_ref: string; turn_ref: string };
   evidence_refs: string[];
   links: Array<{ label: string; href: string }>;
-  causal_links?: Array<{ relationship: 'supersedes'; activity_id: string }>;
+  causal_links?: Array<{ relationship: Relationship; activity_id: string }>;
   created_at: string;
 }
 
@@ -61,62 +68,112 @@ function evidenceLink(value: unknown): Evidence {
 
 export const directDecisionRecordTool = {
   type: 'function', name: 'orquesta_direct_decision_record',
-  description: 'Share an agreed direction or a trial with an observed outcome. Link an earlier decision or trial it replaces by its recorded ID. Use the language of the conversation.',
+  description: 'Record a human-requested plan, agreed decision, or observed trial in the project map. Recording a plan never starts work. In details, preserve the goal, observed outcome or reason for the decision. Look up record IDs before linking related plans, adopted trials or replaced records. Use the conversation language.',
   inputSchema: { type: 'object', additionalProperties: false, required: ['summary', 'evidence'],
     properties: {
       summary: { type: 'string', minLength: 1, maxLength: 1000 },
-      kind: { type: 'string', enum: ['decision', 'trial'] },
-      supersedes: { type: 'array', items: { type: 'string' } },
-      evidence: { type: 'array', items: { type: 'object', additionalProperties: false,
+      kind: { type: 'string', enum: ['decision', 'trial', 'plan'] },
+      details: { type: 'string', minLength: 1, maxLength: 4000 },
+      planStatus: { type: 'string', enum: [...planStatuses], description: 'Required for a plan. Use verified only with evidence of verification.' },
+      supersedes: { type: 'array', maxItems: 32, items: { type: 'string' }, description: 'IDs of prior records replaced by this one. For plan progress, link the previous plan record.' },
+      adopts: { type: 'array', maxItems: 32, items: { type: 'string' }, description: 'IDs of trials or directions adopted by this decision.' },
+      related: { type: 'array', maxItems: 32, items: { type: 'string' }, description: 'IDs of related plans or other records.' },
+      evidence: { type: 'array', maxItems: 32, items: { type: 'object', additionalProperties: false,
         required: ['label', 'url'], properties: { label: { type: 'string' }, url: { type: 'string' } } } },
     } },
 };
 
 export const directDecisionReadTool = {
   type: 'function', name: 'orquesta_project_decisions_read',
-  description: 'Read decisions and observed trials from direct chats, newest first. Use offset for earlier records. Each result identifies its source message and any record it replaces.',
+  description: 'Read the open project’s saved plans, decisions and observed trials, newest first. Search by topic with query. Use recordId to follow a reference, relatedTo to find records pointing to it, or offset to page. Records do not grant permission to execute work.',
   inputSchema: { type: 'object', additionalProperties: false,
-    properties: { agentId: { type: ['string', 'null'] }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 50 } } },
+    properties: {
+      agentId: { type: ['string', 'null'] }, recordId: { type: 'string' }, relatedTo: { type: 'string' },
+      kind: { type: 'string', enum: ['decision', 'trial', 'plan'] }, query: { type: 'string', minLength: 1, maxLength: 200 },
+      offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 50 } } },
 };
 
-export function recordDirectProjectDecision(root: string, source: Source, args: unknown): Decision {
-  const input = args as { summary?: unknown; evidence?: unknown; kind?: unknown; supersedes?: unknown } | null;
-  if (!input || typeof input.summary !== 'string' || !input.summary.trim() || input.summary.length > 1000 || !Array.isArray(input.evidence)) {
+export function recordDirectProjectDecision(root: string, source: Source, args: unknown): ProjectMapRecord {
+  const input = args as {
+    summary?: unknown; evidence?: unknown; kind?: unknown; details?: unknown; planStatus?: unknown;
+    supersedes?: unknown; adopts?: unknown; related?: unknown;
+  } | null;
+  if (!input || typeof input.summary !== 'string' || !input.summary.trim() || input.summary.length > 1000 || !Array.isArray(input.evidence) || input.evidence.length > 32) {
     throw new Error('direct_decision_invalid');
   }
   const title = input.summary.trim();
   const kind = input.kind ?? 'decision';
-  if (kind !== 'decision' && kind !== 'trial') throw new Error('direct_decision_kind_invalid');
-  const identity = JSON.stringify([source.projectId, source.agentId, source.messageId, title]);
-  const id = kind + ':' + createHash('sha256').update(identity).digest('hex');
-  const supersedes = input.supersedes ?? [];
-  if (!Array.isArray(supersedes) || supersedes.some(ref => typeof ref !== 'string' || ref === id)) {
-    throw new Error('direct_decision_predecessor_invalid');
+  if (kind !== 'decision' && kind !== 'trial' && kind !== 'plan') throw new Error('direct_decision_kind_invalid');
+  const details = input.details;
+  if (details !== undefined && (typeof details !== 'string' || !details.trim() || details.length > 4_000)) {
+    throw new Error('direct_decision_details_invalid');
   }
-  if (supersedes.length) {
-    const known = new Set((readProjectActivities(root) as Decision[])
-      .filter(record => record.project_id === source.projectId && (record.kind === 'decision' || record.kind === 'trial')).map(record => record.id));
-    if (supersedes.some(ref => !known.has(ref))) throw new Error('direct_decision_predecessor_unknown');
+  const status = input.planStatus as PlanStatus | undefined;
+  if (kind === 'plan' ? !status || !planStatuses.includes(status) : status !== undefined) {
+    throw new Error('direct_decision_plan_status_invalid');
+  }
+  if (status === 'verified' && input.evidence.length === 0) throw new Error('direct_decision_verification_evidence_required');
+  const identity = JSON.stringify([source.projectId, source.agentId, source.messageId, title, ...(kind === 'plan' ? [status] : [])]);
+  const id = kind + ':' + createHash('sha256').update(identity).digest('hex');
+  const links: NonNullable<ProjectMapRecord['causal_links']> = [];
+  for (const relationship of ['supersedes', 'adopts', 'related'] as const) {
+    const references = input[relationship] ?? [];
+    if (!Array.isArray(references) || references.length > 32 ||
+      references.some(ref => typeof ref !== 'string' || ref === id) ||
+      (relationship === 'adopts' && kind !== 'decision' && references.length > 0)) {
+      throw new Error('direct_decision_relationship_invalid');
+    }
+    links.push(...[...new Set<string>(references)].sort().map(activity_id => ({ relationship, activity_id })));
+  }
+  if (links.length) {
+    const known = new Map(projectRecords(root, source.projectId).map(record => [record.id, record.kind]));
+    for (const link of links) {
+      const target = known.get(link.activity_id);
+      if (!target) throw new Error('direct_decision_predecessor_unknown');
+      if ((link.relationship === 'adopts' && target === 'plan') ||
+        (link.relationship === 'supersedes' && kind === 'plan' && target !== 'plan')) {
+        throw new Error('direct_decision_relationship_invalid');
+      }
+    }
   }
   const refs = input.evidence.map(evidenceLink);
   const entry = {
     id, kind, title,
+    ...(typeof details === 'string' ? { details: details.trim() } : {}),
+    ...(status ? { plan_status: status } : {}),
     project_id: source.projectId, author: { agent_id: source.agentId },
     source: { speaker: 'human', message_ref: source.messageId, conversation_ref: source.threadId, turn_ref: source.turnId },
     evidence_refs: refs.filter(ref => !/^https?:\/\//i.test(ref.url)).map(ref => ref.url),
     links: refs.filter(ref => /^https?:\/\//i.test(ref.url)).map(ref => ({ label: ref.label, href: ref.url })),
-    ...(supersedes.length ? { causal_links: [...new Set<string>(supersedes)].sort().map(activity_id => ({ relationship: 'supersedes', activity_id })) } : {}),
+    ...(links.length ? { causal_links: links } : {}),
   };
-  return appendProjectActivity(root, entry) as Decision;
+  return appendProjectActivity(root, entry) as ProjectMapRecord;
 }
 
-export function readDirectProjectDecisions(root: string, projectId: string, args: unknown): Decision[] {
-  const input = args as { agentId?: string | null; offset?: number; limit?: number } | null;
-  if (!input || typeof input !== 'object') throw new Error('direct_decision_read_invalid');
-  const { agentId, offset = 0, limit = 10 } = input;
-  if ((agentId != null && typeof agentId !== 'string') || !Number.isSafeInteger(offset) || offset < 0
-    || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new Error('direct_decision_read_invalid');
-  return (readProjectActivities(root) as Decision[]).filter(entry => (entry.kind === 'decision' || entry.kind === 'trial') && entry.project_id === projectId
-    && entry.source?.speaker === 'human' && (!agentId || entry.author?.agent_id === agentId))
-    .reverse().slice(offset, offset + limit);
+function projectRecords(root: string, projectId: string): ProjectMapRecord[] {
+  return (readProjectActivities(root) as ProjectMapRecord[]).filter(entry =>
+    (entry.kind === 'decision' || entry.kind === 'trial' || entry.kind === 'plan')
+    && (entry.project_id === undefined || entry.project_id === projectId));
+}
+
+export function readDirectProjectDecisions(root: string, projectId: string, args: unknown): ProjectMapRecord[] {
+  const input = args as { agentId?: string | null; recordId?: string; relatedTo?: string; kind?: ActivityKind; query?: string; offset?: number; limit?: number } | null;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('direct_decision_read_invalid');
+  const { agentId, recordId, relatedTo, kind, query, offset = 0, limit = 10 } = input;
+  if ((agentId != null && typeof agentId !== 'string') ||
+    (recordId !== undefined && typeof recordId !== 'string') ||
+    (relatedTo !== undefined && typeof relatedTo !== 'string') ||
+    (kind !== undefined && kind !== 'decision' && kind !== 'trial' && kind !== 'plan') ||
+    (query !== undefined && (typeof query !== 'string' || !query.trim() || query.length > 200)) ||
+    !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
+    throw new Error('direct_decision_read_invalid');
+  }
+  const term = query?.trim().toLowerCase();
+  return projectRecords(root, projectId).filter(entry =>
+    (!agentId || entry.author?.agent_id === agentId) &&
+    (recordId === undefined || entry.id === recordId) &&
+    (relatedTo === undefined || entry.causal_links?.some(link => link.activity_id === relatedTo)) &&
+    (kind === undefined || entry.kind === kind) &&
+    (!term || [entry.title, entry.details, ...(entry.evidence_refs ?? [])].some(text => typeof text === 'string' && text.toLowerCase().includes(term)))
+  ).reverse().slice(offset, offset + limit);
 }

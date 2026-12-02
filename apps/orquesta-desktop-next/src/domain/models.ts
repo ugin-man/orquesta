@@ -273,6 +273,9 @@ export interface ProjectActivityEntry {
   links: ProjectActivityLink[];
   planStatus: string | null;
   supersedes: string[];
+  details?: string;
+  adopts?: string[];
+  related?: string[];
 }
 
 export interface ProjectMapReadModel {

@@ -411,6 +411,7 @@ export interface ProjectActivityUi {
   id: string; kind: string; title: string; source: string | null; actor: string | null;
   evidenceRefs: string[]; links: Array<{ label: string; href: string }>;
   planStatus: string | null; supersedes: string[]; createdAt: string | null;
+  details?: string; adopts?: string[]; related?: string[];
 }
 export interface ProjectMapUiSnapshot {
   files: ProjectMapFileUi[];
