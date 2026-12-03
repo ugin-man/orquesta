@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import executionKernel from '@orquesta/execution-kernel';
 import { expect, test } from 'vitest';
+import type { ConversationRoleId } from '../contracts/p3-assistant';
 import { readDirectProjectDecisions, recordDirectProjectDecision } from './direct-project-decisions';
 import { projectSnapshotFromDocuments } from './repository-reader';
 
@@ -40,6 +41,26 @@ test('keeps an unstarted plan, its trial, a decision and the updated plan in the
     });
     expect(() => record({ kind: 'plan', planStatus: 'verified', summary: 'Unverified claim', evidence: [] })).toThrow(/evidence_required/);
     expect(() => record({ summary: 'Missing target', related: ['unknown'], evidence: [] })).toThrow(/predecessor_unknown/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('requires an explicit recipient and authorizes existing work separately', () => {
+  const root = mkdtempSync(join(tmpdir(), 'orquesta-decision-sharing-'));
+  const specialist = 'p3-specialist-123456789abc-1';
+  const record = (humanText: string, kind = 'decision', agentId: ConversationRoleId = specialist) => recordDirectProjectDecision(root,
+    { projectId: 'map', agentId, threadId: 'thread', turnId: 'turn', messageId: humanText, humanText },
+    { kind, ...(kind === 'plan' ? { planStatus: 'idea' } : {}), summary: '3D案を採用', evidence: [] });
+  try {
+    const shareOnly = '進行中の背景制作は3D案を採用。統括者に共有して。';
+    expect(record(shareOnly).coordinator_delivery).toEqual({ quote: shareOnly, ongoing_work: false });
+    const shareWithWork = '3D案を採用。統括者に共有して。背景制作にも反映して。';
+    expect(record(shareWithWork).coordinator_delivery).toEqual({ quote: shareWithWork, ongoing_work: true });
+    expect(record('今の背景制作にも伝えてみたらどう？').coordinator_delivery).toBeUndefined();
+    expect(record('統括者に伝えなくていいので、記録だけにしてください。').coordinator_delivery).toBeUndefined();
+    expect(record('統括者に共有して。', 'plan').coordinator_delivery).toBeUndefined();
+    expect(record('統括者に共有して。', 'decision', 'p3-coordinator').coordinator_delivery).toBeUndefined();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

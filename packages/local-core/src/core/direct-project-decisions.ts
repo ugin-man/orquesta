@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { appendProjectActivity, readProjectActivities } from '@orquesta/project-structure/src/activity-ledger.js';
-import type { ConversationRoleId } from '../contracts/p3-assistant';
+import { isP3Specialist, type ConversationRoleId } from '../contracts/p3-assistant';
 
-type Source = { projectId: string; agentId: ConversationRoleId; messageId: string; threadId: string; turnId: string };
+type Source = { projectId: string; agentId: ConversationRoleId; messageId: string; threadId: string; turnId: string; humanText?: string };
 type Evidence = { label: string; url: string };
 type HumanMessage = { messageId: string; text: string };
 
@@ -32,7 +32,7 @@ type PlanStatus = typeof planStatuses[number];
 type ActivityKind = 'decision' | 'trial' | 'plan';
 type Relationship = 'supersedes' | 'adopts' | 'related';
 
-interface ProjectMapRecord {
+export interface ProjectMapRecord {
   id: string;
   kind: ActivityKind;
   details?: string;
@@ -44,6 +44,7 @@ interface ProjectMapRecord {
   evidence_refs: string[];
   links: Array<{ label: string; href: string }>;
   causal_links?: Array<{ relationship: Relationship; activity_id: string }>;
+  coordinator_delivery?: { quote: string; ongoing_work: boolean };
   created_at: string;
 }
 
@@ -93,6 +94,25 @@ export const directDecisionReadTool = {
       offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 50 } } },
 };
 
+// Keep the record tool compatible with existing Codex threads, whose tool
+// schemas are persisted at thread creation. The host sees the submitted
+// human message independently of the tool arguments.
+function coordinatorDelivery(text: string | undefined): ProjectMapRecord['coordinator_delivery'] {
+  const quote = text?.trim();
+  if (!quote || quote.length > 2000 || /(?:記録|保存|メモ)(?:する)?(?:だけ|のみ)|(?:共有|伝達)(?:は)?不要|共有しない|伝えない|共有しなくて|伝えなくて|\b(?:only|just) (?:record|save|note)\b|\b(?:do not|don't|no need to) (?:tell|share|notify|inform|forward)\b/iu.test(quote)) return;
+  const clauses = quote.split(/[。.!！\n、,，;；]+/u).map(clause => clause.trim())
+    .filter(clause => !/[?？「」『』"“”]/u.test(clause));
+  const japaneseRequest = /(?:伝えて|共有して|知らせて|引き継いで|反映して)(?:ください|下さい|ほしい)?$/u;
+  const japaneseWork = /(?:担当|制作|作業|進行中の仕事|今の仕事)[^にへ]{0,20}(?:に|へ)も?(?:伝えて|共有して|知らせて|引き継いで|反映して)/u;
+  const englishRequest = /^(?:and\s+)?(?:please\s+)?(?:tell|notify|inform|share|forward|pass|apply|reflect)\b/iu;
+  const englishWork = /\b(?:to|into) (?:the |our )?(?:ongoing|current|in-progress) (?:[\w-]+ ){0,4}(?:work|task|assignment)s?\b/iu;
+  const ongoingWork = clauses.some(clause => (japaneseRequest.test(clause) && japaneseWork.test(clause))
+    || (englishRequest.test(clause) && englishWork.test(clause)));
+  const coordinator = clauses.some(clause => (japaneseRequest.test(clause) && /統括(?:者)?(?:に|へ)も?/u.test(clause))
+    || (englishRequest.test(clause) && /\bcoordinator\b/iu.test(clause)));
+  if (ongoingWork || coordinator) return { quote, ongoing_work: ongoingWork };
+}
+
 export function recordDirectProjectDecision(root: string, source: Source, args: unknown): ProjectMapRecord {
   const input = args as {
     summary?: unknown; evidence?: unknown; kind?: unknown; details?: unknown; planStatus?: unknown;
@@ -137,8 +157,10 @@ export function recordDirectProjectDecision(root: string, source: Source, args: 
     }
   }
   const refs = input.evidence.map(evidenceLink);
+  const delivery = kind === 'decision' && isP3Specialist(source.agentId) ? coordinatorDelivery(source.humanText) : undefined;
   const entry = {
     id, kind, title,
+    ...(delivery ? { coordinator_delivery: delivery } : {}),
     ...(typeof details === 'string' ? { details: details.trim() } : {}),
     ...(status ? { plan_status: status } : {}),
     project_id: source.projectId, author: { agent_id: source.agentId },
@@ -150,7 +172,7 @@ export function recordDirectProjectDecision(root: string, source: Source, args: 
   return appendProjectActivity(root, entry) as ProjectMapRecord;
 }
 
-function projectRecords(root: string, projectId: string): ProjectMapRecord[] {
+export function projectRecords(root: string, projectId: string): ProjectMapRecord[] {
   return (readProjectActivities(root) as ProjectMapRecord[]).filter(entry =>
     (entry.kind === 'decision' || entry.kind === 'trial' || entry.kind === 'plan')
     && (entry.project_id === undefined || entry.project_id === projectId));

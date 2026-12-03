@@ -66,10 +66,18 @@ function ActivityCard({ entry, labels, actor, locale, backlinks, onFindFile, onS
   const status = recordStatus(rawStatus, locale);
   const label = [status, backlinks?.replacedBy.length ? recordLabels.replaced[locale] : null].filter(Boolean).join(' · ');
   const conversation = entry.actor && entry.source ? { agentId: entry.actor, source: entry.source } : null;
+  const delivery = entry.coordinatorDelivery;
+  const deliveryLabel = delivery && ({
+    pending: ja ? '統括者への配信待ち' : 'Awaiting coordinator',
+    received: ja ? '統括者が受信済み' : 'Received by coordinator',
+    failed: ja ? '統括者への配信を要確認' : 'Coordinator delivery needs attention',
+  }[delivery.status]);
   const related = [...new Set([...(entry.related ?? []), ...(backlinks?.related ?? [])])];
   return <article className="project-record-card" id={onSelect ? undefined : `project-record-${entry.id}`} tabIndex={-1}>
     <header><span>{kind}</span>{label && <b>{label}</b>}</header>
     <h3>{entry.title}</h3>
+    {deliveryLabel && <p className="project-record-details">{deliveryLabel}</p>}
+    {delivery?.summary && <p className="project-record-details">{delivery.summary}</p>}
     {entry.details && <p className="project-record-details">{entry.details}</p>}
     {(actor || entry.createdAt) && <div className="project-record-attribution">
       {actor && <span>{actor}</span>}
@@ -80,8 +88,9 @@ function ActivityCard({ entry, labels, actor, locale, backlinks, onFindFile, onS
     <RecordReferences label={ja ? '採用した方針' : 'Adopted by'} ids={backlinks?.adoptedBy ?? []} labels={labels} onSelect={onSelect} />
     <RecordReferences label={ja ? '見直した方針・試行' : 'Revises'} ids={entry.supersedes} labels={labels} onSelect={onSelect} />
     <RecordReferences label={ja ? '後継の記録' : 'Superseded by'} ids={backlinks?.replacedBy ?? []} labels={labels} onSelect={onSelect} />
-    {(entry.source || entry.evidenceRefs.length > 0 || entry.links.length > 0) && <details className="project-record-provenance">
+    {(entry.source || delivery || entry.evidenceRefs.length > 0 || entry.links.length > 0) && <details className="project-record-provenance">
       <summary>{ja ? '根拠を見る' : 'Show sources'}</summary>
+      {delivery && <blockquote>{delivery.quote}</blockquote>}
       <div className="project-record-evidence">
         {conversation && onOpenConversation
           ? <button type="button" onClick={() => onOpenConversation(conversation.agentId, conversation.source)}>

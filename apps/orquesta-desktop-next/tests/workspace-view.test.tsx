@@ -12,12 +12,33 @@ import {
 } from '../src/features/thread/ChatSurfaceV2';
 import { VoiceCaptureController, type VoiceCaptureHandle } from '../src/features/conversation/voice-capture';
 import { Composer } from '../src/features/conversation/Composer';
+import { ProjectMapPanel } from '../src/features/workspace/ProjectMapPanel';
 import { WorkspaceView } from '../src/features/workspace/WorkspaceView';
 import { createPreviewDesktopClient, PreviewDesktopClient, previewSnapshot } from '../src/testing/preview-client';
 import { PREVIEW_DISCONNECT_MS, PREVIEW_REVIEW_MS, PREVIEW_WORK_MS, PREVIEW_WORK_START_MS } from '../src/testing/p3-journey';
 import type { NotificationGateway } from '../src/application/notification-coordinator';
 import { createInitialApplicationState, type ApplicationState } from '../src/application/state';
 import type { ApplicationStore } from '../src/application/store';
+
+test('shows whether a specialist decision reached the coordinator and exposes the original quote', async () => {
+  const user = userEvent.setup();
+  const quote = '3D案を採用、今進んでいる背景制作にも伝えて';
+  const renderMap = (status: 'pending' | 'received') => <ProjectMapPanel locale="ja"
+    snapshot={{ ...previewSnapshot, projectMap: { files: [], activities: [{
+      id: 'decision:background', title: '3D案を採用', kind: 'decision', source: 'human-message', actor: 'visual-specialist',
+      links: [], evidenceRefs: ['assets/3d-preview.png'], supersedes: [], planStatus: null,
+      coordinatorDelivery: { status, quote, summary: status === 'received' ? '背景制作のレビューに反映します。' : null },
+    }] } }} />;
+  const view = render(renderMap('pending'));
+  expect(screen.getByText('統括者への配信待ち')).toBeInTheDocument();
+  await user.click(screen.getByText('根拠を見る'));
+  expect(screen.getByText(quote)).toBeVisible();
+  expect(screen.getByText('human-message')).toBeVisible();
+  view.rerender(renderMap('received'));
+  expect(screen.queryByText('統括者への配信待ち')).not.toBeInTheDocument();
+  expect(screen.getByText('統括者が受信済み')).toBeInTheDocument();
+  expect(screen.getByText('背景制作のレビューに反映します。')).toBeInTheDocument();
+});
 
 test('opens at the assistant without a creation button and separates it from work agents', async () => {
   const { container } = render(<App client={new PreviewDesktopClient({ assistantFirst: true })} />);

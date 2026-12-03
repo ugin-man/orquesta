@@ -536,7 +536,10 @@ export function runDesktopCore(runtime: DesktopCodexService, coreTransport: Desk
               prepareConversation: async (fingerprint: string) => prepareDirectAgentConversation({ rootPath: sendRequest.rootPath,
                 projectId: sendRequest.projectId, targetAgentId: directRole,
                 messageId: sendRequest.messageId ?? sendRequest.correlationId, text: sendRequest.text }, fingerprint,
-                await planning.list(sendRequest.rootPath, sendRequest.projectId), assistant.humanMessages),
+                await planning.list(sendRequest.rootPath, sendRequest.projectId), assistant.humanMessages, () => {
+                  kickPlanning();
+                  void repository.refresh().catch(() => undefined);
+                }),
             } : {}),
           };
           let result;

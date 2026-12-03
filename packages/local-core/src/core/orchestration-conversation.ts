@@ -6,7 +6,8 @@ import { executionAttempts, executionWorkId } from './specialist-execution';
 /** Rebuild conversation handoffs and results from the project journals. */
 export async function orchestrationConversation(request: AssistantRequestItem, snapshot: ReturnType<Intake['snapshot']>,
   deliveryFor: (messageId: string) => Promise<MessageDeliveryRecord | null>,
-  executionView: (intentId: string, executionId?: string) => Promise<SpecialistExecutionView | null>): Promise<OrchestrationConversationItem[]> {
+  executionView: (intentId: string, executionId?: string) => Promise<SpecialistExecutionView | null>,
+  reviewIdFor = (workId: string, _executionId: string, _reviewedAt?: string) => `${workId}-review`): Promise<OrchestrationConversationItem[]> {
   const { planning, executions } = snapshot;
   const messages: OrchestrationConversationItem[] = [];
   for (const intent of planning.intents.filter(item => item.request.id === request.id)) {
@@ -28,7 +29,7 @@ export async function orchestrationConversation(request: AssistantRequestItem, s
       for (const attempt of attempts) {
         const id = executionWorkId(execution.id, attempt.number);
         const [workDelivery, reviewDelivery] = await Promise.all([
-          deliveryFor(id), deliveryFor(`${id}-review`),
+          deliveryFor(id), deliveryFor(reviewIdFor(id, execution.id, attempt.factTimes.review)),
         ]);
         if (work.registered && workDelivery?.turn_id) messages.push({ id: `handoff:${id}`, targetAgentId: work.registered.agentId,
           senderAgentId: 'p3-coordinator', senderLabel: 'Coordinator', kind: 'handoff', createdAt: attempt.number ? attempt.createdAt : times.registered ?? execution.createdAt,
@@ -51,7 +52,7 @@ export async function orchestrationConversation(request: AssistantRequestItem, s
         continue;
       }
       const reviewed = work.review && !work.failure && !work.cancelled;
-      const delivery = await deliveryFor(`${executionWorkId(execution.id, work.attempt ?? 0)}-review`);
+      const delivery = await deliveryFor(reviewIdFor(executionWorkId(execution.id, work.attempt ?? 0), execution.id, attempts.at(-1)?.factTimes.review));
       messages.push({ id: `result:${execution.id}`, targetAgentId: 'p3-assistant', senderAgentId: reviewed ? 'p3-coordinator' : 'system',
         senderLabel: reviewed ? 'Coordinator' : 'Orquesta', kind: 'result', createdAt: end, title: intent.request.title,
         requestRevision: intent.request.revision, outputs: output ? [output] : [],

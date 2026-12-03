@@ -411,6 +411,7 @@ export interface ProjectStructureUiSnapshot {
 
 export interface ProjectMapFileUi { path: string; kind: 'file' | 'directory'; testFile?: boolean; }
 export interface ProjectActivityUi {
+  coordinatorDelivery?: { status: 'pending' | 'received' | 'failed'; quote: string; summary: string | null };
   id: string; kind: string; title: string; source: string | null; actor: string | null;
   evidenceRefs: string[]; links: Array<{ label: string; href: string }>;
   planStatus: string | null; supersedes: string[]; createdAt: string | null;
