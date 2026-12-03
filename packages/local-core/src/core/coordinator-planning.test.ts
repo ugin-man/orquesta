@@ -253,7 +253,7 @@ test('delivers a specialist decision with its human evidence and preserves the r
     });
     const restart = (advanceWork = false) => new CoordinatorPlanning(
       { ...f.runtime, isThreadBusy: busy, listConversation, reconcileDispatch } as unknown as DesktopCodexService,
-      undefined, undefined, advanceWork ? () => f.root : undefined);
+      undefined, advanceWork ? () => f.root : undefined);
     await f.assistant.admit(f.root, f.projectId, 'coordinator-thread', 'p3-coordinator');
     await restart().pump(f.root, f.projectId);
     expect(f.runtime.sendMessage).not.toHaveBeenCalled();

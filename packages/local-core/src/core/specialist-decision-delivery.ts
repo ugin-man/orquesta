@@ -9,7 +9,8 @@ import { directDecisionReadTool, directDecisionRecordTool, projectRecords, readD
 import { decisionDeliveryId, decisionDeliveryReceipts, recordDecisionDelivery, type WorkAdjustment } from './decision-delivery-data';
 import { MessageLedger } from './message-ledger-v2';
 import { SessionBindingResolutionError, SessionBindingResolver } from './session-binding-resolver';
-import { executionAttempts, readExecutionFinalResponse } from './specialist-execution';
+import { executionAttempts } from './returning-specialists';
+import { readExecutionFinalResponse } from './specialist-execution';
 
 type Runtime = Pick<DesktopCodexService, 'sendMessage' | 'readTurnStatus'>
   & Partial<Pick<DesktopCodexService, 'reconcileDispatch' | 'isThreadBusy' | 'listConversation'>>;
