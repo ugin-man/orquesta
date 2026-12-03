@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
 
 import {
+  assignmentDeliveryActivity,
   MessageLedger,
   inspectLegacyMessageLedgerMigration,
   legacyMessageLedgerPath,
@@ -37,6 +38,24 @@ function base(rootPath: string, messageId = 'message-1') {
     targetAgentId: 'orchestrator'
   };
 }
+
+test('a saved start remains unconfirmed until the current connection observes its exact turn', async () => {
+  const rootPath = await project();
+  const input = { ...base(rootPath), threadId: 'thread-1', turnId: 'turn-1' };
+  const writer = new MessageLedger();
+  await writer.record({ ...input, threadId: null, turnId: null, state: 'queued' });
+  await writer.record({ ...input, turnId: null, state: 'thread_ready' });
+  await writer.record({ ...input, turnId: null, state: 'turn_starting' });
+  await writer.record({ ...input, state: 'turn_started' });
+  const restarted = new MessageLedger();
+  const delivery = await restarted.read(input);
+  expect(delivery?.state).toBe('turn_started');
+  expect(await assignmentDeliveryActivity(delivery)).toBe('unconfirmed');
+  expect(await assignmentDeliveryActivity(delivery, async (threadId, turnId) =>
+    threadId === input.threadId && turnId === input.turnId ? 'running' : 'unconfirmed')).toBe('running');
+  await writer.record({ ...input, state: 'completed' });
+  expect(await assignmentDeliveryActivity(await restarted.read(input), async () => 'running')).toBe('settling');
+});
 
 function recordDigest(record: unknown): string {
   return createHash('sha256')

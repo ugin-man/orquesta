@@ -12,6 +12,8 @@ export type StepStatus =
   | 'unknown'
   | 'cancelled';
 
+export type AssignmentActivity = 'queued' | 'accepted' | 'running' | 'settling' | 'unconfirmed';
+
 export interface StepEvidence {
   readonly stepId: string;
   readonly specialistId: string;
@@ -20,6 +22,8 @@ export interface StepEvidence {
   readonly taskTitle: string;
   readonly agentId?: string;
   readonly status: StepStatus;
+  readonly activity?: AssignmentActivity;
+  readonly activityOwner?: 'specialist' | 'coordinator';
   readonly result?: string | null;
   readonly evidence?: Pick<SpecialistResult, 'artifacts' | 'checks'>;
 }

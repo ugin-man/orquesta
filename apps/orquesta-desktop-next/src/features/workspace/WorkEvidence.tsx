@@ -3,7 +3,7 @@ import type { AssistantRequestItem } from '../../domain/models';
 type Execution = NonNullable<AssistantRequestItem['execution']>;
 type Evidence = Pick<NonNullable<Execution['result']>, 'artifacts' | 'checks'>;
 
-function EvidenceList({ evidence, ja, onOpenArtifact }: { evidence: Evidence; ja: boolean; onOpenArtifact?: (path: string) => void }) {
+export function EvidenceList({ evidence, ja, onOpenArtifact }: { evidence: Evidence; ja: boolean; onOpenArtifact?: (path: string) => void }) {
   return <>
     {evidence.artifacts.length > 0 && <ul>{evidence.artifacts.map(file => <li key={file.path}>
       {onOpenArtifact

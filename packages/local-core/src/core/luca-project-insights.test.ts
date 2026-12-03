@@ -14,6 +14,28 @@ const response = (id: string) => ({ show: true, ja: copy, en: copy, evidenceIds:
 
 afterEach(() => vi.useRealTimers());
 
+test('considers a burst in bounded batches without consuming records omitted from an inference', async () => {
+  vi.useFakeTimers();
+  const assessed: string[] = [];
+  const generate = vi.fn(async (request: LucaInferenceRequest) => {
+    const { records } = request.input as { records: Array<{ id: string; changed: boolean }> };
+    expect(records.length).toBeLessThanOrEqual(24);
+    assessed.push(...records.filter(record => record.changed).map(record => record.id));
+    return { show: false };
+  });
+  const insights = new LucaProjectInsights(generate, vi.fn());
+  insights.setConnected(true);
+  insights.observe(map([]));
+  const activities = Array.from({ length: 31 }, (_, index) => ({
+    id: `decision:${index}`, title: `Topic${index}`, kind: 'decision',
+    source: null, actor: 'specialist', evidenceRefs: [], links: [], planStatus: null, supersedes: [], createdAt: null,
+  }));
+  insights.observe(map([], { activities }));
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(generate).toHaveBeenCalledTimes(3);
+  expect(assessed.sort()).toEqual(activities.map(record => record.id).sort());
+});
+
 test('evaluates a coalesced filesystem delta once and ignores unchanged or partial inventory', async () => {
   vi.useFakeTimers();
   const generate = vi.fn(async (_request: LucaInferenceRequest) => response('e1'));

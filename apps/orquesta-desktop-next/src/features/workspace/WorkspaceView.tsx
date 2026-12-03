@@ -34,7 +34,7 @@ import {
 import type { ApplicationStore } from '../../application/store';
 import { AssistantControls } from './AssistantControls';
 import type { OpenChangedFile } from '../thread/ChangedFiles';
-import { ActiveWork, mergeOrchestrationMessages, useOrchestrationRequests } from './OrchestrationActivity';
+import { ActiveWork, mergeOrchestrationMessages, useOrchestrationRequests, workRows, type WorkRow } from './OrchestrationActivity';
 import { isP3Specialist } from '../../domain/models';
 import type { ApplicationState, WorkspaceRoute } from '../../application/state';
 import {
@@ -203,6 +203,7 @@ function ProjectSidebar({
 
 function WorkLedger({
   state,
+  rows,
   selectedAgentId,
   selectedWorkOrderKey,
   onSelectAgent,
@@ -211,6 +212,7 @@ function WorkLedger({
   locale,
 }: {
   state: ApplicationState;
+  rows: WorkRow[];
   selectedAgentId: string | null;
   selectedWorkOrderKey: string | null;
   onSelectAgent(agentId: string): void;
@@ -242,13 +244,20 @@ function WorkLedger({
       <section className="ledger-group running-group" aria-label={locale === 'ja' ? '作業エージェント' : 'Work agents'}>
         <header><h3>AGENTS</h3><b>{agents.length}</b></header>
         {agents.map((agent) => {
+          const managed = agent.id === 'p3-coordinator' || isP3Specialist(agent.id);
+          const work = rows.find(row => row.target === agent.id);
+          const status = managed ? work?.activity === 'running' ? 'working' : 'standby' : agent.status;
+          const label = managed
+            ? work?.status ?? (isP3Specialist(agent.id) ? (locale === 'ja' ? '登録済み' : 'Registered') : agentStatusCopy('standby', locale))
+            : agentStatusCopy(status, locale);
+          const title = managed ? work?.title : agent.currentTaskTitle;
           const decision = openAttention.find((item) => item.sourceAgentId === agent.id);
           const decisionCopy = decision ? attentionPresentationCopy(decision, locale) : null;
           return <button key={agent.id} type="button" className={`${selectedAgentId === agent.id && !selectedWorkOrderKey ? 'is-selected' : ''}${decision ? ' has-decision' : ''}`} onClick={() => onSelectAgent(agent.id)}>
-            <i className={`ledger-status status-${agent.status}`} aria-hidden="true" />
-            <span><b>{agent.displayName}</b><small>{agentStatusCopy(agent.status, locale)}</small><em>{decisionCopy?.title ?? agent.currentTaskTitle ?? (locale === 'ja' ? '担当待ち' : 'Awaiting assignment')}</em></span>
+            <i className={`ledger-status status-${status}`} aria-hidden="true" />
+            <span><b>{agent.displayName}</b><small>{label}</small><em>{decisionCopy?.title ?? title ?? (locale === 'ja' ? '担当待ち' : 'Awaiting assignment')}</em></span>
             {decision ? <mark>{locale === 'ja' ? '判断待ち' : 'DECISION'}</mark> : null}
-            <time dateTime={agent.lastEvidenceAt ?? undefined}>{compactTime(agent.lastEvidenceAt, locale)}</time>
+            {!managed && <time dateTime={agent.lastEvidenceAt ?? undefined}>{compactTime(agent.lastEvidenceAt, locale)}</time>}
           </button>;
         })}
       </section>
@@ -498,12 +507,15 @@ function WorkSurface({
   selectedAgent,
   selectedAttention,
   findFile,
+  requests,
+  rows,
 }: Pick<WorkspaceViewProps, 'state' | 'store' | 'locale'> & {
   selectedAgent: AgentSummary;
   selectedAttention: AttentionItem | null;
   findFile(path: string): void;
+  requests: ReturnType<typeof useOrchestrationRequests>;
+  rows: WorkRow[];
 }) {
-  const requests = useOrchestrationRequests(state, store);
   const messages = useMemo(() => mergeOrchestrationMessages(state.messages, requests.items, selectedAgent.id),
     [state.messages, requests.items, selectedAgent.id]);
   const conversationState = { ...state, messages };
@@ -514,7 +526,7 @@ function WorkSurface({
     <>
       <section className="execution-conversation" aria-label={locale === 'ja' ? '作業会話' : 'Work conversation'}>
         {(selectedAgent.id === 'p3-assistant' || selectedAgent.id === 'p3-coordinator' || isP3Specialist(selectedAgent.id)) && <AssistantControls key={`${state.snapshot?.project.id}:${selectedAgent.id}`} store={store} locale={locale} agentId={selectedAgent.id} />}
-        <ActiveWork items={requests.items} state={state} store={store} ja={locale === 'ja'} />
+        <ActiveWork rows={rows} state={state} store={store} ja={locale === 'ja'} />
         {requests.error && <p className="work-status-error" role="status">{locale === 'ja' ? '仕事の状況を取得できません。会話は引き続き利用できます。' : 'Work status is unavailable. Chat remains available.'}</p>}
         <ChatSurfaceV2
           state={conversationState}
@@ -545,13 +557,6 @@ function WorkSurface({
   );
 }
 
-function focusProjectRecord(id: string) {
-  const record = document.getElementById(`project-record-${id}`);
-  if (!record) return;
-  record.focus({ preventScroll: true });
-  record.scrollIntoView?.({ block: 'nearest' });
-}
-
 function MapView({
   state,
   store,
@@ -560,18 +565,30 @@ function MapView({
   onSessionStateChange,
   activityPath,
   recordId,
+  onOpenConversation,
 }: Pick<WorkspaceViewProps, 'state' | 'store' | 'locale'> & {
   sessionState?: OrquestaMapSessionState;
   onSessionStateChange(state: OrquestaMapSessionState): void;
   activityPath?: string;
   recordId?: string;
+  onOpenConversation(agentId: string, source: string): void;
 }) {
   const snapshot = state.snapshot!;
   const [mapLayer, setMapLayer] = useState<'project' | 'agents'>(activityPath || recordId ? 'project' : 'agents');
   const [fileSearch, setFileSearch] = useState(activityPath);
+  const [focusedRecord, setFocusedRecord] = useState(() => recordId ? { id: recordId } : undefined);
   useEffect(() => {
-    if (recordId && mapLayer === 'project') focusProjectRecord(recordId);
-  }, [recordId, mapLayer]);
+    if (activityPath) {
+      setFileSearch(activityPath);
+      setMapLayer('project');
+    }
+  }, [activityPath]);
+  useEffect(() => {
+    if (recordId) {
+      setFocusedRecord({ id: recordId });
+      setMapLayer('project');
+    }
+  }, [recordId]);
   const requests = useOrchestrationRequests(state, store, mapLayer === 'project');
   const [inspectedAgentId, setInspectedAgentId] = useState<string | null>(null);
   const inspectedAgent = inspectedAgentId ? snapshot.agents.find((agent) => agent.id === inspectedAgentId) ?? null : null;
@@ -587,13 +604,14 @@ function MapView({
         <button type="button" className={mapLayer === 'project' ? 'is-active' : ''} aria-pressed={mapLayer === 'project'} onClick={() => setMapLayer('project')}>PROJECT</button>
         <button type="button" className={mapLayer === 'agents' ? 'is-active' : ''} aria-pressed={mapLayer === 'agents'} onClick={() => setMapLayer('agents')}>AGENTS</button>
       </nav>
-      <div className={`map-route-stage${inspectedAgent ? ' has-map-inspector' : ''}`}>
+      <div className={`map-route-stage${mapLayer === 'agents' && inspectedAgent ? ' has-map-inspector' : ''}`}>
         <h1 id="map-route-title" className="sr-only">ORQUESTA MAP</h1>
         {mapLayer === 'project' ? <ProjectMapPanel key={snapshot.project.id} snapshot={snapshot} locale={locale}
-          requests={requests.items} plansLoading={requests.loading} plansUnavailable={Boolean(requests.error)}
+          requests={requests.items} requestsVerified={requests.verified} plansLoading={requests.loading} plansUnavailable={Boolean(requests.error)}
           fileSearch={fileSearch} onFindFile={setFileSearch} onClearFileSearch={() => setFileSearch(undefined)}
-          observation={<LucaProjectObservation key={snapshot.project.id} snapshot={snapshot} store={store} locale={locale}
-            openRecord={focusProjectRecord} openFile={setFileSearch} />}
+          recordTarget={focusedRecord} onOpenConversation={onOpenConversation}
+          observation={<LucaProjectObservation key={JSON.stringify([snapshot.project.id, snapshot.project.rootPath])} snapshot={snapshot} store={store} locale={locale}
+            openRecord={id => setFocusedRecord({ id })} openFile={setFileSearch} />}
         /> : <OrquestaMap
           key={snapshot.project.id}
           snapshot={snapshot}
@@ -679,8 +697,10 @@ function WorkflowsView({ state, store, locale }: Pick<WorkspaceViewProps, 'state
   );
 }
 
-function HistoryView({ state, store, locale }: Pick<WorkspaceViewProps, 'state' | 'store' | 'locale'>) {
-  const [tab, setTab] = useState<'activity' | 'conversations' | 'evidence'>('activity');
+type HistorySource = { projectId: string; agentId: string; messageId: string };
+
+function HistoryView({ state, store, locale, source }: Pick<WorkspaceViewProps, 'state' | 'store' | 'locale'> & { source?: HistorySource }) {
+  const [tab, setTab] = useState<'activity' | 'conversations' | 'evidence'>(source ? 'conversations' : 'activity');
   const [searchDraft, setSearchDraft] = useState(state.historyQuery);
   const snapshot = state.snapshot!;
   const agentHistory = snapshot.agents.flatMap((agent) => agent.history.map((entry) => ({ ...entry, agent })));
@@ -689,6 +709,12 @@ function HistoryView({ state, store, locale }: Pick<WorkspaceViewProps, 'state' 
     ? snapshot.agents.find((agent) => agent.id === state.historySelectedAgentId) ?? null
     : null;
   const historyViewportRef = useRef<HTMLDivElement>(null);
+  const sourceMessage = useRef<HTMLElement>(null);
+  const sourceId = source?.agentId === state.historySelectedAgentId ? source?.messageId : undefined;
+  const sourceVisible = state.historyMessages.some(message => message.id === sourceId);
+  useEffect(() => {
+    if (tab === 'conversations' && sourceVisible) sourceMessage.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [tab, sourceVisible, sourceId]);
   const historyIdentityRef = useRef('');
   historyIdentityRef.current = `${state.historySelectedAgentId ?? ''}\u0000${state.historyQuery}`;
   useEffect(() => setSearchDraft(state.historyQuery), [state.historyQuery, state.historySelectedAgentId]);
@@ -718,7 +744,37 @@ function HistoryView({ state, store, locale }: Pick<WorkspaceViewProps, 'state' 
           const agent = snapshot.agents.find((candidate) => candidate.id === summary.targetAgentId) ?? null;
           return <button key={summary.targetAgentId} type="button" className={summary.targetAgentId === state.historySelectedAgentId ? 'is-active' : ''} onClick={() => store.selectHistoryAgent(summary.targetAgentId)}><span>{agent?.displayName ?? summary.targetAgentId}</span><small>{agent ? agentStatusCopy(agent.status, locale) : (locale === 'ja' ? '過去の担当者' : 'Former agent')}</small></button>;
         })}{state.historyIndexCursor && <button type="button" disabled={state.historyLoading} onClick={() => void store.loadOlderHistoryIndex()}>{locale === 'ja' ? '過去の担当者をさらに表示' : 'Older conversations'}</button>}</nav>
-        <div className="history-conversation-column"><form onSubmit={(event) => { event.preventDefault(); store.setHistoryQuery(searchDraft); }}><label className="evidence-search"><Search aria-hidden="true" /><span className="sr-only">{locale === 'ja' ? '会話を検索' : 'Search conversation'}</span><input type="search" value={searchDraft} onChange={(event) => setSearchDraft(event.target.value)} placeholder={locale === 'ja' ? 'この会話を検索' : 'Search this conversation'} /></label><button type="submit" disabled={!state.historySelectedAgentId || state.historyLoading}>{locale === 'ja' ? '検索' : 'Search'}</button></form>{historyAgent && <button type="button" onClick={() => store.openHistoryAgentInWork()}>{locale === 'ja' ? 'WORKで開く' : 'Open in WORK'}</button>}<div ref={historyViewportRef} className="evidence-messages">{state.historyLoading ? <p className="empty-state">LOADING CONVERSATION…</p> : state.historyMessages.length === 0 ? <p className="empty-state">{state.historyCursor ? (locale === 'ja' ? 'この範囲には一致がありません。さらに古い会話を検索できます。' : 'No match in this range. Search the older range to continue.') : (locale === 'ja' ? '一致する会話はありません。' : 'No matching conversation.')}</p> : state.historyMessages.map((message) => <article key={message.id} className={`evidence-message role-${message.role}`}><header><b>{message.authorLabel}</b><time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString(locale === 'ja' ? 'ja-JP' : 'en-US')}</time></header><p>{message.text}</p>{message.evidenceLabel && <small>{message.evidenceLabel}</small>}</article>)}</div>{state.historyCursor && <button type="button" disabled={state.historyOlderLoading} onClick={() => void loadOlderHistory()}>{state.historyOlderLoading ? (locale === 'ja' ? '読み込み中…' : 'Loading…') : (locale === 'ja' ? 'さらに古い会話' : 'Older')}</button>}</div>
+        <div className="history-conversation-column">
+          <div className="history-conversation-tools">
+            <form onSubmit={event => { event.preventDefault(); store.setHistoryQuery(searchDraft); }}>
+              <label className="evidence-search"><Search aria-hidden="true" />
+                <span className="sr-only">{locale === 'ja' ? '会話を検索' : 'Search conversation'}</span>
+                <input type="search" value={searchDraft} onChange={event => setSearchDraft(event.target.value)}
+                  placeholder={locale === 'ja' ? 'この会話を検索' : 'Search this conversation'} />
+              </label>
+              <button type="submit" disabled={!state.historySelectedAgentId || state.historyLoading}>{locale === 'ja' ? '検索' : 'Search'}</button>
+            </form>
+            {historyAgent && <button type="button" onClick={() => store.openHistoryAgentInWork()}>{locale === 'ja' ? 'WORKで開く' : 'Open in WORK'}</button>}
+          </div>
+          {sourceId && !sourceVisible && !state.historyLoading &&
+            <p className="history-source-reference" role="status">{state.historyCursor
+              ? (locale === 'ja' ? '参照メッセージを探すには、さらに古い会話を表示してください。' : 'Show older messages to find the referenced message.')
+              : (locale === 'ja' ? '履歴内に参照メッセージが見つかりませんでした。' : 'The referenced message was not found in this history.')} <code>{sourceId}</code></p>}
+          <div ref={historyViewportRef} className="evidence-messages">
+            {state.historyLoading ? <p className="empty-state">LOADING CONVERSATION…</p>
+              : state.historyMessages.length === 0 ? <p className="empty-state">{state.historyCursor
+                ? (locale === 'ja' ? 'この範囲には一致がありません。さらに古い会話を検索できます。' : 'No match in this range. Search the older range to continue.')
+                : (locale === 'ja' ? '一致する会話はありません。' : 'No matching conversation.')}</p>
+              : state.historyMessages.map(message => <article key={message.id} ref={message.id === sourceId ? sourceMessage : undefined}
+                className={`evidence-message role-${message.role}${message.id === sourceId ? ' is-source-message' : ''}`}>
+                <header><b>{message.authorLabel}</b><time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString(locale === 'ja' ? 'ja-JP' : 'en-US')}</time></header>
+                <p>{message.text}</p>{message.evidenceLabel && <small>{message.evidenceLabel}</small>}
+              </article>)}
+          </div>
+          {state.historyCursor && <button type="button" className="history-older-messages" disabled={state.historyOlderLoading}
+            onClick={() => void loadOlderHistory()}>{state.historyOlderLoading
+              ? (locale === 'ja' ? '読み込み中…' : 'Loading…') : (locale === 'ja' ? 'さらに古い会話' : 'Older')}</button>}
+        </div>
       </div>}
       {tab === 'evidence' && <div className="history-evidence-grid"><section><header><span>AGENT RECORDS</span><h2>EVIDENCE</h2></header>{evidence.length === 0 ? <p className="empty-state">{locale === 'ja' ? 'エージェント証拠はありません。' : 'No agent evidence.'}</p> : evidence.map((entry) => <article key={`${entry.agent.id}:${entry.id}`} className="history-evidence-entry"><header><span>{evidenceLevelCopy(entry.level, locale)}</span><time dateTime={entry.observedAt ?? undefined}>{compactTime(entry.observedAt, locale)}</time></header><h3>{entry.title}</h3><p>{entry.detail}</p><small>{entry.agent.displayName} / {evidenceTypeCopy(entry.type, locale)}</small></article>)}</section><aside className="inspection-records"><h2>INSPECTIONS</h2>{snapshot.inspectionRuns.length === 0 ? <p>{locale === 'ja' ? '監査記録はありません。' : 'No inspection records.'}</p> : snapshot.inspectionRuns.map((run) => <article key={run.runId}><span>{uiStateCopy(run.status, locale)}</span><h3>{run.displayName}</h3><p>{run.focus ?? (locale === 'ja' ? 'プロジェクト全体' : 'Whole project')}</p><small>{run.sourceCount} SOURCES</small></article>)}</aside></div>}
     </section>
@@ -1064,6 +1120,7 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
   const [dismissedProjectGuideIds, setDismissedProjectGuideIds] = useState<Set<string>>(() => new Set());
   const [mapSessionStates, setMapSessionStates] = useState<Record<string, OrquestaMapSessionState>>({});
   const [fileTarget, setFileTarget] = useState<{ projectId: string; path: string } | null>(null);
+  const [historySource, setHistorySource] = useState<HistorySource>();
   const [recordTarget, setRecordTarget] = useState<{ projectId: string; recordId: string } | null>(null);
   const snapshot = state.snapshot;
   const projectId = snapshot?.project.id;
@@ -1078,6 +1135,11 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
     setFileTarget(null);
     setRecordTarget({ projectId, recordId });
     store.setRoute('map');
+  }, [projectId, store]);
+  const openMapConversation = useCallback((agentId: string, messageId: string) => {
+    if (!projectId) return;
+    setHistorySource({ projectId, agentId, messageId });
+    store.openHistoryConversation(agentId);
   }, [projectId, store]);
   const selectedAgent = useMemo(() => snapshot?.agents.find((agent) => agent.id === state.selectedAgentId) ?? snapshot?.agents[0] ?? null, [snapshot, state.selectedAgentId]);
 
@@ -1105,6 +1167,8 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
   const projectSurface = selectProjectSurface(projectLifecycle);
   const inactive = projectSurface !== 'ready' || !snapshot || !selectedAgent;
   const renderedRoute = inactive ? 'work' : state.route;
+  const workRequests = useOrchestrationRequests(state, store, !inactive && renderedRoute === 'work');
+  const rows = workRows(workRequests.items, state, workRequests.verified, locale === 'ja');
   useEffect(() => {
     if (renderedRoute !== 'map' || fileTarget?.projectId !== snapshot?.project.id) setFileTarget(null);
     if (renderedRoute !== 'map' || recordTarget?.projectId !== snapshot?.project.id) setRecordTarget(null);
@@ -1201,6 +1265,7 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
     void updateWorkspaceLayout({ navigationCompact: false }).finally(() => setNavigationExpandedIntent(null));
   };
   const navigateWorkspace = (route: WorkspaceRoute) => {
+    if (route === 'history') setHistorySource(undefined);
     store.setRoute(route);
     if (!navigationExpanded) return;
     setNavigationExpandedIntent(false);
@@ -1329,13 +1394,13 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
         /></div>
       </main>
         : renderedRoute === 'work' ? <>
-        {workLedgerVisible && <WorkLedger state={state} selectedAgentId={selectedAgent.id} selectedWorkOrderKey={selectedWorkOrderKey} onSelectAgent={selectAgent} onSelectWorkOrder={selectWorkOrder} onViewHistory={() => store.setRoute('history')} locale={locale} />}
+        {workLedgerVisible && <WorkLedger rows={rows} state={state} selectedAgentId={selectedAgent.id} selectedWorkOrderKey={selectedWorkOrderKey} onSelectAgent={selectAgent} onSelectWorkOrder={selectWorkOrder} onViewHistory={() => { setHistorySource(undefined); store.setRoute('history'); }} locale={locale} />}
         {workLedgerVisible && <WorkLedgerDivider width={workLedgerWidth} locale={locale} onResize={setWorkLedgerWidth} onCommit={commitWorkLedgerWidth} />}
         <main id="main-content" className="execution-workspace route-enter">
-          <WorkSurface state={state} store={store} locale={locale} selectedAgent={selectedAgent} selectedAttention={selectedAttention}
+          <WorkSurface requests={workRequests} rows={rows} state={state} store={store} locale={locale} selectedAgent={selectedAgent} selectedAttention={selectedAttention}
             findFile={findFile} />
           <div className="ledger-composer-slot">
-            {snapshot && <LucaProjectObservation key={snapshot.project.id} snapshot={snapshot} store={store} locale={locale}
+            {snapshot && <LucaProjectObservation key={JSON.stringify([snapshot.project.id, snapshot.project.rootPath])} snapshot={snapshot} store={store} locale={locale}
               openRecord={findRecord} openFile={findFile} />}
             <Composer state={state} store={store} locale={locale} guideDismissed={guideDismissed} onDismissGuide={dismissProjectGuide} />
           </div>
@@ -1350,10 +1415,12 @@ export function WorkspaceView({ state, store, locale, onLocaleChange, onNotifica
           locale={locale}
           sessionState={mapSessionStates[snapshot.project.id]}
           onSessionStateChange={(next) => updateMapSessionState(snapshot.project.id, next)}
+          onOpenConversation={openMapConversation}
         />}
         {renderedRoute === 'decisions' && <DecisionsView state={state} locale={locale} onOpen={openAttentionItem} />}
         {renderedRoute === 'workflows' && <WorkflowsView state={state} store={store} locale={locale} />}
-        {renderedRoute === 'history' && <HistoryView state={state} store={store} locale={locale} />}
+        {renderedRoute === 'history' && <HistoryView state={state} store={store} locale={locale}
+          source={historySource?.projectId === snapshot?.project.id ? historySource : undefined} />}
       </main>}
       {projectDialog && <ProjectDialog projects={state.projects} currentId={state.runtimeAuthority?.projectId ?? null} adding={state.addingProject} locale={locale} onAdd={() => store.chooseProjectFolder()} onFolderSelected={(selection) => { setProjectDialog(false); setFolderProjectSelection(selection); }} onNew={() => { store.retireProjectEntryIntent(); setProjectDialog(false); setNewProjectOriginId(state.selectedProjectId); setNewProjectDialog(true); }} onClose={() => { store.retireProjectEntryIntent(); setProjectDialog(false); }} onSelect={(projectId) => store.selectProject(projectId, { sendDraft: projectEntrySendDraft })} onArchive={(projectId) => store.archiveProject(projectId)} />}
       {newProjectDialog && <NewProjectDialog adding={state.addingProject} locale={locale} onStart={(name) => store.createStarterProject(name, { sendDraft: projectEntrySendDraft })} onClose={() => { store.retireProjectEntryIntent(); setNewProjectDialog(false); setNewProjectOriginId(null); }} />}

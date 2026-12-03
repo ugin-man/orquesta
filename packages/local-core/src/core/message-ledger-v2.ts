@@ -1,3 +1,4 @@
+import type { AssignmentActivity } from '../contracts/step-evidence';
 import { createHash } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
 import { lstat, open, readdir, realpath, rename, unlink } from 'node:fs/promises';
@@ -11,6 +12,17 @@ import {
   projectStorageFileBoundary,
   projectStoragePath
 } from './project-storage-layout';
+
+/** Read live evidence for the exact turn bound by the durable delivery record. */
+export async function assignmentDeliveryActivity(
+  delivery: MessageDeliveryRecord | null,
+  observe?: (threadId: string, turnId: string) => Promise<AssignmentActivity>,
+): Promise<AssignmentActivity> {
+  if (!delivery || delivery.state === 'queued' || delivery.state === 'thread_ready') return 'queued';
+  if (delivery.state === 'completed' || delivery.state === 'failed') return 'settling';
+  if (!delivery.thread_id || !delivery.turn_id || !observe) return 'unconfirmed';
+  return observe(delivery.thread_id, delivery.turn_id);
+}
 
 export type MessageDeliveryState = 'queued' | 'thread_ready' | 'turn_starting' | 'dispatch_accepted' | 'turn_started' | 'completed' | 'failed';
 

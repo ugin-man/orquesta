@@ -8,7 +8,6 @@ interface TestInventory { count: number; paths?: string[]; }
 interface TrialReview { decision: ProjectActivityEntry; trial: ProjectActivityEntry; }
 
 const LUCA_ID = 'orquesta-admin';
-const REVIEWED_TRIAL_LIMIT = 128;
 
 function latestTrialReview(activities: readonly ProjectActivityEntry[]): TrialReview | null {
   const records = activities.filter(entry => entry.source && (entry.planStatus === null || entry.planStatus === 'agreed'));
@@ -40,7 +39,7 @@ function reviewedTrials(key: string, root: string): string[] {
   try {
     const saved = JSON.parse(localStorage.getItem(key) ?? 'null');
     if (saved?.root === root && Array.isArray(saved.ids)) {
-      return saved.ids.filter((id: unknown): id is string => typeof id === 'string').slice(-REVIEWED_TRIAL_LIMIT);
+      return saved.ids.filter((id: unknown): id is string => typeof id === 'string');
     }
   } catch { /* Keep the acknowledgment in memory when storage is unavailable. */ }
   return [];
@@ -79,16 +78,19 @@ export function LucaProjectObservation({ snapshot, store, locale, openRecord, op
   openFile?(path: string): void;
 }) {
   const key = `orquesta:test-growth:${snapshot.project.id}`;
-  const reviewKey = `orquesta:luca-reviewed-trials:${snapshot.project.id}`;
+  const projectRoot = snapshot.project.rootPath;
+  const reviewKey = `orquesta:luca-reviewed:${JSON.stringify([snapshot.project.id, projectRoot])}`;
   const map = snapshot.projectMap;
   const inventory = useMemo((): TestInventory | null => {
     if (map?.filesSource !== 'filesystem' || map.filesPartial || !map.testFiles) return null;
     const paths = map.files.filter(file => file.testFile).map(file => file.path).sort();
     return { count: map.testFiles.count, paths: paths.length === map.testFiles.count ? paths : undefined };
   }, [map?.files, map?.filesPartial, map?.filesSource, map?.testFiles]);
-  const projectRoot = snapshot.project.rootPath;
   const [baseline, setBaseline] = useState(() => baselineFor(key, projectRoot));
-  const [reviewed, setReviewed] = useState(() => reviewedTrials(reviewKey, projectRoot));
+  const [reviewed, setReviewed] = useState(() => [...new Set([
+    ...reviewedTrials(reviewKey, projectRoot),
+    ...reviewedTrials(`orquesta:luca-reviewed-trials:${snapshot.project.id}`, projectRoot),
+  ])]);
   const [fullDraftFor, setFullDraftFor] = useState<string | null>(null);
   const review = useMemo(() => map?.activitiesPartial ? null : latestTrialReview(map?.activities ?? []), [map?.activities, map?.activitiesPartial]);
   const remember = useCallback((value: TestInventory) => {
@@ -103,7 +105,7 @@ export function LucaProjectObservation({ snapshot, store, locale, openRecord, op
   if (snapshot.project.status === 'offline' || !snapshot.agents.some(agent => agent.id === LUCA_ID)) return null;
   const ja = locale === 'ja';
   const acknowledge = (id: string) => {
-    const ids = [...reviewed, id].slice(-REVIEWED_TRIAL_LIMIT);
+    const ids = [...new Set([...reviewed, id])];
     setReviewed(ids);
     try { localStorage.setItem(reviewKey, JSON.stringify({ root: projectRoot, ids })); } catch { /* Keep the in-memory acknowledgment. */ }
   };
@@ -113,7 +115,12 @@ export function LucaProjectObservation({ snapshot, store, locale, openRecord, op
     if (ref.kind === 'record') {
       const record = map?.activities.find(entry => entry.id === ref.recordId);
       return record ? [{
-        label: record.title, citation: `${JSON.stringify(record.title)} (${record.id})`,
+        label: record.title,
+        citation: [
+          JSON.stringify(record.title),
+          `(${[record.id, record.createdAt?.slice(0, 10)].filter(Boolean).join(', ')})`,
+          record.details && JSON.stringify(record.details.slice(0, 480)),
+        ].filter(Boolean).join(' '),
         open: openRecord && (() => openRecord(record.id)),
       }] : [];
     }

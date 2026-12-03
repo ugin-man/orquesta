@@ -33,7 +33,7 @@ import type {
   VoiceOperationStatus,
   VoiceStatus,
 } from '../domain/models';
-import { P3Journey, PREVIEW_WORK_MS, PREVIEW_REVIEW_MS } from './p3-journey';
+import { P3Journey, PREVIEW_WORK_START_MS, PREVIEW_DISCONNECT_MS, PREVIEW_RECONNECT_MS, PREVIEW_WORK_MS, PREVIEW_REVIEW_MS } from './p3-journey';
 import { compareConversationEntryOrder } from '../domain/exact-order';
 import {
   type AttachmentBinarySource,
@@ -441,6 +441,7 @@ export interface PreviewDesktopClientOptions {
   /** Browser preview uses the current entry flow; older focused fixtures can stay coordinator-based. */
   assistantFirst?: boolean;
   p3Journey?: boolean;
+  p3Disconnect?: boolean;
   recovery?: boolean;
   state?: 'ready' | 'empty' | 'uninitialized';
   organizationSize?: number;
@@ -462,7 +463,8 @@ export class PreviewDesktopClient implements DesktopClient {
   readonly #assistantFirst: boolean;
   #assistantContext: AssistantContextView | null = null;
   readonly #journey: P3Journey | null;
-  #journeyTimer: ReturnType<typeof setTimeout> | undefined;
+  #journeyTimers: ReturnType<typeof setTimeout>[] = [];
+  readonly #journeyDisconnect: boolean;
   readonly #listeners = new Set<(event: DesktopEvent) => void>();
   readonly #messages: ReadonlyMap<string, ConversationMessage[]>;
   readonly #status: RuntimeStatus;
@@ -486,7 +488,8 @@ export class PreviewDesktopClient implements DesktopClient {
 
   constructor(options: PreviewDesktopClientOptions = {}) {
     this.#assistantFirst = options.assistantFirst === true;
-    this.#journey = options.p3Journey && (!options.state || options.state === 'ready') ? new P3Journey() : null;
+    this.#journeyDisconnect = options.p3Disconnect === true;
+    this.#journey = options.p3Journey && (!options.state || options.state === 'ready') ? new P3Journey(this.#journeyDisconnect) : null;
     let status = clone(readyStatus);
     let snapshot: WorkspaceSnapshot | null = clone(previewSnapshot);
     let projects = clone(previewProjects);
@@ -565,7 +568,7 @@ export class PreviewDesktopClient implements DesktopClient {
 
   async dispose(): Promise<void> {
     this.#disposed = true;
-    clearTimeout(this.#journeyTimer);
+    this.#journeyTimers.forEach(clearTimeout);
     this.#listeners.clear();
   }
 
@@ -899,10 +902,15 @@ export class PreviewDesktopClient implements DesktopClient {
     if (started) {
       const publishSnapshot = () => this.emitScenarioEvent({ type: 'snapshot', snapshot: this.#readPreviewSnapshot() });
       publishSnapshot();
-      this.#journeyTimer = setTimeout(() => {
-        publishSnapshot();
-        this.#journeyTimer = setTimeout(publishSnapshot, PREVIEW_REVIEW_MS);
-      }, PREVIEW_WORK_MS);
+      this.#journeyTimers = [PREVIEW_WORK_START_MS, PREVIEW_WORK_MS, PREVIEW_WORK_MS + PREVIEW_REVIEW_MS]
+        .map(delay => setTimeout(publishSnapshot, delay));
+      if (this.#journeyDisconnect) {
+        for (const [delay, state] of [[PREVIEW_DISCONNECT_MS, 'disconnected'], [PREVIEW_RECONNECT_MS, 'connected']] as const) {
+          this.#journeyTimers.push(setTimeout(() => this.emitScenarioEvent({
+            type: 'runtime', event: { type: 'runtime.notification', notification: { kind: 'provider_connection', state } },
+          }), delay));
+        }
+      }
     }
     return result;
   }
@@ -1105,6 +1113,7 @@ export function createPreviewDesktopClient(search = typeof window === 'undefined
   return new PreviewDesktopClient({
     assistantFirst: true,
     p3Journey: !['state', 'scenario', 'org', 'lineSizes', 'messages', 'activity'].some(key => params.has(key)),
+    p3Disconnect: params.get('disconnect') === '1',
     recovery: params.get('scenario') === 'recovery',
     state: state === 'empty' || state === 'uninitialized' ? state : 'ready',
     organizationSize: Number.isFinite(organizationSize) && organizationSize > 0 ? organizationSize : undefined,

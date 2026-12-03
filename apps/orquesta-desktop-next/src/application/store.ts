@@ -1538,10 +1538,19 @@ export class ApplicationStore {
     }
   }
 
+  openHistoryConversation(agentId: string): void {
+    if (selectProjectLifecycle(this.#state) !== 'ready' || !this.#readGuard()) return;
+    this.#historyTicket += 1;
+    this.#set({ route: 'history', historySelectedAgentId: agentId, historyQuery: '',
+      historyMessages: [], historyCursor: null, historyLoading: false, historyOlderLoading: false });
+    void this.loadHistoryIndex(null, false, false, agentId);
+  }
+
   async loadHistoryIndex(
     cursor = null as import('../domain/models').HistoryCursor | null,
     preserveConversation = false,
     summaryOnly = false,
+    targetAgentId?: string,
   ): Promise<boolean> {
     const guard = this.#readGuard();
     if (!guard) return false;
@@ -1576,10 +1585,10 @@ export class ApplicationStore {
           .find((item) => item.targetAgentId === this.#state.historySelectedAgentId);
         if (selectedSummary) conversations = [...conversations, selectedSummary];
       }
-      const selected = this.#state.historySelectedAgentId
-        && conversations.some((item) => item.targetAgentId === this.#state.historySelectedAgentId)
+      const selected = targetAgentId ?? (this.#state.historySelectedAgentId
+        && (cursor || preserveConversation || conversations.some(item => item.targetAgentId === this.#state.historySelectedAgentId))
         ? this.#state.historySelectedAgentId
-        : conversations[0]?.targetAgentId ?? null;
+        : conversations[0]?.targetAgentId ?? null);
       const query = preserveConversation && selected === this.#state.historySelectedAgentId
         ? this.#state.historyQuery
         : '';
@@ -2708,6 +2717,7 @@ export class ApplicationStore {
         // Pending-request actionability depends on the live connection, even
         // when the durable conversation has not changed. Reuse its local read;
         // connection metadata does not belong in the history journal.
+        this.#set({ providerConnectionRevision: this.#state.providerConnectionRevision + 1 });
         const selected = this.#state.selectedAgentId;
         const support = this.#state.supportAgentId;
         if (selected) void this.loadConversation(selected);

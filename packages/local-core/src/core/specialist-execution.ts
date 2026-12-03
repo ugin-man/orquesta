@@ -6,7 +6,7 @@ import type { PlacementTaskV3 } from '@orquesta/contracts';
 import { P3_COORDINATOR_ID, MAX_ASSIGNMENT_ARTIFACT_PREVIEW_BYTES, type AssignmentArtifactPreview, type AssignmentArtifactRef, type AssignmentPlanningIntent, type AssignmentProposal, type SpecialistExecutionIntent,
   type SpecialistExecutionFacts, type SpecialistExecutionView, type SpecialistResult, type SpecialistExecutionData } from '../contracts/p3-assistant';
 import type { DesktopCodexService, PreparedConversation } from './desktop-codex-service';
-import { MessageLedger, type MessageDeliveryRecord } from './message-ledger-v2';
+import { assignmentDeliveryActivity, MessageLedger, type MessageDeliveryRecord } from './message-ledger-v2';
 import { PlacementTaskPort } from './placement-task-port';
 import { SessionBindingResolver } from './session-binding-resolver';
 import { requestIntake, type Intake } from './assistant-request-intake';
@@ -40,7 +40,7 @@ export function executionAttempts(data: SpecialistExecutionData, execution: Spec
 const canRevise = (review: SpecialistExecutionFacts['review']) =>
   Boolean(review && !review.accepted && text(review.revisionInstructions));
 
-type Runtime = Pick<DesktopCodexService, 'sendMessage' | 'getRuntimeInfo' | 'getRoleCapabilities' | 'readTurnStatus' | 'listConversation' | 'interruptTurn'> & Partial<Pick<DesktopCodexService, 'isThreadBusy'>>;
+type Runtime = Pick<DesktopCodexService, 'sendMessage' | 'getRuntimeInfo' | 'getRoleCapabilities' | 'readTurnStatus' | 'listConversation' | 'interruptTurn'> & Partial<Pick<DesktopCodexService, 'isThreadBusy' | 'observedTurnActivity'>>;
 
 async function artifact(rootPath: string, relative: string, preview?: Buffer[]) {
   if (!text(relative, 2048) || path.isAbsolute(relative)) throw new Error('Result paths must be project-relative.');
@@ -143,7 +143,7 @@ export class SpecialistExecution {
       const view = byStep.get(step.id), specialist = proposal.specialists.find(person => person.id === step.specialistId);
       const acceptedResult = view?.state === 'completed' ? view.result : undefined;
       return { stepId: step.id, specialistId: step.specialistId, specialistLabel: view?.registered?.title ?? specialist?.title, agentId: view?.registered?.agentId ?? specialist?.existingAgentId ?? undefined,
-        taskId: view?.registered?.taskId, taskTitle: step.title, status: view?.state ?? (withdrawn ? 'cancelled' : 'queued'),
+        taskId: view?.registered?.taskId, taskTitle: step.title, activity: view?.activity, activityOwner: view?.activityOwner, status: view?.state ?? (withdrawn ? 'cancelled' : 'queued'),
         result: view?.review?.summary ?? view?.failure?.error ?? view?.cancelled?.reason ?? view?.result?.summary,
         ...(acceptedResult ? { evidence: { artifacts: acceptedResult.artifacts, checks: acceptedResult.checks } } : {}) };
     });
@@ -172,7 +172,15 @@ export class SpecialistExecution {
     const state: SpecialistExecutionView['state'] = facts.cancelled ? 'cancelled' : facts.failure ? 'failed'
       : facts.review ? facts.review.accepted ? task?.state === 'accepted' ? 'completed' : 'reviewing' : retry ? 'revising' : 'needs_revision'
       : ambiguous ? 'unknown' : facts.result || review ? 'reviewing' : attempt.number > 0 ? 'revising' : work ? 'working' : 'preparing';
-    return { id: execution.id, ...facts, state, attempt: attempt.number,
+    // A result waiting for review and a coordinator turn actually running
+    // are separate observations, even though both belong to the review stage.
+    const reviewing = state === 'reviewing' || (state === 'unknown' && Boolean(facts.result || review));
+    const delivery = reviewing ? review : work;
+    const owner = reviewing ? P3_COORDINATOR_ID : facts.registered?.agentId;
+    const activity = delivery && (delivery.project_id !== projectId || delivery.target_agent_id !== owner)
+      ? 'unconfirmed'
+      : await assignmentDeliveryActivity(delivery, this.runtime.observedTurnActivity?.bind(this.runtime));
+    return { id: execution.id, ...facts, state, activity, activityOwner: reviewing ? 'coordinator' : 'specialist', attempt: attempt.number,
       ...(state === 'needs_revision' ? { haltReason: facts.review
         && Object.prototype.hasOwnProperty.call(facts.review, 'revisionInstructions')
         && facts.review.revisionInstructions === null ? 'user_input' as const : 'legacy' as const } : {}),

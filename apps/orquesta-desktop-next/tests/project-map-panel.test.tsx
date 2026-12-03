@@ -1,12 +1,16 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
-import { describe, expect, test, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import { LucaProjectObservation } from '../src/features/workspace/LucaProjectObservation';
 import { ProjectMapPanel } from '../src/features/workspace/ProjectMapPanel';
+import { P3Journey, PREVIEW_WORK_START_MS } from '../src/testing/p3-journey';
 import { previewSnapshot } from '../src/testing/preview-client';
+
+afterEach(cleanup);
 
 describe('ProjectMapPanel', () => {
   test('keeps plan work, actual files, and durable records in separate regions', () => {
     const onFindFile = vi.fn();
+    const onOpenConversation = vi.fn();
     const snapshot = {
       ...previewSnapshot,
       projectMap: {
@@ -28,12 +32,23 @@ describe('ProjectMapPanel', () => {
         }],
       },
     };
-    render(<ProjectMapPanel snapshot={snapshot} locale="en" onFindFile={onFindFile} requests={[{
+    render(<ProjectMapPanel snapshot={snapshot} locale="en" onFindFile={onFindFile} onOpenConversation={onOpenConversation} requests={[{
       id: 'draft', revision: 1, status: 'draft', title: 'Camera design discussion', scope: 'Camera direction',
       decisions: 'Keep the fixed camera.', openQuestions: '', targetFlow: '', sourceMessageId: 'human-camera',
       authorizationQuote: null, updatedAt: '', executionState: 'not_dispatched',
     }]} />);
 
+    const graph = screen.getByRole('region', { name: 'Plan relationships' });
+    expect(within(graph).getByRole('button', { name: /Inspect clusters Idea/ })).toBeInTheDocument();
+    fireEvent.click(within(graph).getByRole('button', { name: /Selected direction/ }));
+    const detail = screen.getByRole('complementary', { name: 'Selected record' });
+    expect(within(detail).getByText('Depth keeps overlapping objects distinguishable.')).toBeInTheDocument();
+    fireEvent.click(within(detail).getByText('Show sources'));
+    fireEvent.click(within(detail).getByRole('button', { name: 'Open source conversation' }));
+    expect(onOpenConversation).toHaveBeenCalledWith('owner', 'review');
+    fireEvent.click(within(detail).getByRole('button', { name: 'Try a depth view' }));
+    expect(within(detail).getByRole('heading', { name: 'Try a depth view' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Files & records' }));
     const plan = screen.getByRole('region', { name: 'Plan & work' });
     const files = screen.getByRole('region', { name: 'File tree' });
     const records = screen.getByRole('complementary', { name: 'Decisions & trials' });
@@ -60,8 +75,29 @@ describe('ProjectMapPanel', () => {
     expect(within(records).getByRole('link', { name: /Review/ })).toHaveAttribute('href', 'https://example.test/review');
   });
 
+  test('uses current turn evidence for map nodes and preserves the plan when connection evidence is stale', () => {
+    const journey = new P3Journey();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
+    try {
+      journey.send({ text: 'この内容で依頼します', targetAgentId: 'p3-assistant' } as Parameters<P3Journey['send']>[0]);
+      clock.mockReturnValue(PREVIEW_WORK_START_MS);
+      const snapshot = journey.snapshot(previewSnapshot);
+      const requests = journey.requests();
+      const view = render(<ProjectMapPanel snapshot={snapshot} locale="en" requests={requests} requestsVerified />);
+      const graph = screen.getByRole('region', { name: 'Plan relationships' });
+      expect(within(graph).getAllByRole('button', { name: /Working/ })).toHaveLength(3);
+      view.rerender(<ProjectMapPanel snapshot={snapshot} locale="en" requests={requests} requestsVerified={false} />);
+      expect(within(graph).queryByRole('button', { name: /Working/ })).toBeNull();
+      expect(within(graph).getAllByRole('button', { name: /Checking execution status/ })).toHaveLength(3);
+      expect(within(screen.getByRole('complementary', { name: 'Selected record' })).getByRole('heading', { name: '顧客CSVの保存前チェック' })).toBeInTheDocument();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   test('states when the read seam has not supplied inventory or ledger entries', () => {
     render(<ProjectMapPanel snapshot={previewSnapshot} locale="en" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Files & records' }));
     expect(screen.getByText(/Project structure has not been read yet/)).toBeInTheDocument();
     expect(screen.getByText(/No persisted decisions or trials/)).toBeInTheDocument();
   });
