@@ -5,6 +5,7 @@ import { P3_ASSISTANT_ID, type AssistantContextView, type ConversationRoleId } f
 import { canonicalProjectRoot, projectStorageFileBoundary } from './project-storage-layout';
 
 const { compileConversationContext } = compiler as { compileConversationContext(input: unknown): ContextPack };
+interface ContextSource { path: string; text: string; priority: number }
 interface ContextPack { revision: string; text: string; bytes: number; manifest: Array<{ path: string; sha256: string; bytes: number }> }
 const MAX_BYTES = 65_536;
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
@@ -127,7 +128,11 @@ export class RoleContextStore {
     return this.read(root, projectId);
   }
 
-  async prepareTurn(rootPath: string, projectId: string, messageId: string, fingerprint: string) {
+  async readSpecialty(rootPath: string): Promise<string | null> {
+    return readText(rootPath, `${this.base}/SPECIALTY.md`);
+  }
+
+  async prepareTurn(rootPath: string, projectId: string, messageId: string, fingerprint: string, extraSources: ContextSource[] = []) {
     const root = await canonicalProjectRoot(rootPath);
     if (!await this.initialized(root, projectId)) throw new Error('assistant_context_not_initialized');
     const receiptPath = `${this.base}/turns/${hash(messageId)}.json`;
@@ -148,7 +153,7 @@ export class RoleContextStore {
       if (file.path === this.rolePath) return { path: `builtin:roles/${this.roleName}`, priority: file.priority, text: this.roleText };
       return null;
     }));
-    const pack = compileConversationContext({ projectId, agentId: this.agentId, sources: sources.filter(source => source !== null) });
+    const pack = compileConversationContext({ projectId, agentId: this.agentId, sources: [...sources.filter(source => source !== null), ...extraSources] });
     const userRevision = sources[0] ? hash(sources[0].text) : null;
     // Content-addressed packs are reused across turns, not copied per session generation.
     await createOnce(root, `${this.base}/packs/${pack.revision}.json`, JSON.stringify(pack));

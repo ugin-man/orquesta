@@ -4,6 +4,7 @@ const { createEventStore } = require("@orquesta/event-store");
 const { canonicalJson } = require("@orquesta/contracts");
 const digest = value => createHash("sha256").update(canonicalJson(value)).digest("hex");
 const TYPE = "intake.request.updated";
+const SPECIALIST_FLOW = /^coordinator:(work|plan)\/p3-specialist-[a-f0-9]{12}-[1-9][0-9]*$/u;
 const { planningReducers, validateAssignmentProposal } = require('./assignment-planning');
 const { executionReducers } = require('./specialist-execution');
 
@@ -16,6 +17,11 @@ function validateRequestUpdate(input) {
     if (typeof input[key] !== "string" || input[key].includes("\0") || input[key].length > (key === "operationId" ? 128 : 8000)) throw new Error("intake_invalid");
   }
   if (!input.operationId.trim() || !input.title.trim() || !input.scope.trim()) throw new Error("intake_invalid");
+  const scopedFlow = SPECIALIST_FLOW.exec(input.targetFlow);
+  if (/^coordinator:(?:work|plan)\//u.test(input.targetFlow)
+    && (!scopedFlow || (input.executionMode && input.executionMode !== (scopedFlow[1] === "work" ? "execute" : "plan")))) {
+    throw new Error("intake_specialist_flow_invalid");
+  }
   if (input.requestId !== null && (typeof input.requestId !== "string" || !/^REQ-[a-f0-9]{24}$/.test(input.requestId))) throw new Error("intake_invalid");
   if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0
     || !["draft", "confirmed", "withdrawn"].includes(input.status)
@@ -152,15 +158,15 @@ function createRequestIntake({ stateRoot, projectId }) {
       const existing = current.state.requests[id];
       if ((existing?.revision ?? 0) !== input.expectedRevision || (input.requestId !== null && !existing)) throw new Error("intake_revision_conflict");
       if (!existing && input.status === "withdrawn") throw new Error("intake_invalid_transition");
+      const modeFromFlow = input.targetFlow === 'coordinator:work' || SPECIALIST_FLOW.exec(input.targetFlow)?.[1] === 'work'
+        ? 'execute' : 'plan';
       const item = { id, revision: input.expectedRevision + 1, status: input.status,
         title: input.title, scope: input.scope, decisions: input.decisions, openQuestions: input.openQuestions,
         targetFlow: input.targetFlow, sourceMessageId: source.messageId,
         authorizationQuote: input.status === "confirmed" ? input.authorizationQuote : null,
         updatedAt: new Date().toISOString(), executionState: "not_dispatched",
-        // v1 threads retain their original tool schema. Its targetFlow already
-        // selects a route; support the two explicit host route IDs without
-        // guessing intent from prose or silently executing historical requests.
-        executionMode: input.executionMode ?? (input.targetFlow === 'coordinator:work' ? 'execute' : 'plan') };
+        // Existing threads can designate a specialist with the original tool schema.
+        executionMode: input.executionMode ?? modeFromFlow };
       store.commit({ expected_revision: current.cursor.journalSequence,
         batch_id: `intake-${digest(input.operationId)}`, actor: { type: source.kind, id: source.kind === "user" ? "desktop-user" : "p3-assistant" },
         correlation_id: source.messageId,

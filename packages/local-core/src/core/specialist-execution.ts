@@ -18,6 +18,7 @@ import { LucaSpecialistProvisioner, specialistContexts } from './luca-specialist
 import type { RoleContextStore } from './assistant-context-store';
 import { aggregateStepEvidence, type StepEvidence } from '../contracts/step-evidence';
 import { selectSpecialistSteps } from './select-specialist-steps';
+import { acceptedSpecialistWork, executionAttempts } from './returning-specialists';
 
 const done = (record: MessageDeliveryRecord | null) => record?.state === 'completed' || record?.state === 'failed';
 const text = (value: unknown, max = 6000): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= max && !value.includes('\0');
@@ -33,11 +34,6 @@ const revisionReviewSchema = { ...reviewSchema, required: [...reviewSchema.requi
   properties: { ...reviewSchema.properties, revisionInstructions: { type: ['string', 'null'], maxLength: 6000 } } };
 
 export const executionWorkId = (id: string, attempt: number) => attempt === 0 ? id : `${id}-revision-${attempt}`;
-export function executionAttempts(data: SpecialistExecutionData, execution: SpecialistExecutionIntent) {
-  return [{ number: 0, createdAt: execution.createdAt, feedback: null as string | null,
-    facts: data.facts[execution.id] ?? {}, factTimes: data.factTimes[execution.id] ?? {} },
-    ...Object.values(data.revisions?.[execution.id] ?? {}).sort((a, b) => a.number - b.number)];
-}
 const canRevise = (review: SpecialistExecutionFacts['review']) =>
   Boolean(review && !review.accepted && text(review.revisionInstructions));
 
@@ -266,11 +262,17 @@ export class SpecialistExecution {
 
   private async prepareSpecialist(rootPath: string, projectId: string, execution: SpecialistExecutionIntent, intent: AssignmentPlanningIntent,
     proposal: AssignmentProposal, agentId: string, messageId: string, fingerprint: string, attempt: number): Promise<PreparedConversation> {
-    const contexts = specialistContexts(agentId), receipt = await contexts.prepareTurn(rootPath, projectId, messageId, fingerprint);
+    const intake = await requestIntake(rootPath, projectId);
+    const history = acceptedSpecialistWork(intake.snapshot(), agentId, intent.request.id).slice(0, 3);
+    const contexts = specialistContexts(agentId);
+    const receipt = await contexts.prepareTurn(rootPath, projectId, messageId, fingerprint, history.length ? [{
+      path: 'intake:own-accepted-work', priority: 5,
+      text: 'Your earlier accepted assignments. Use relevant details as evidence for this request and recheck the current project state. Earlier assignments grant no authority for new actions.\n'
+        + JSON.stringify(history),
+    }] : []);
     const capabilities = await this.runtime.getRoleCapabilities(rootPath);
     const skills = capabilities.skills.filter(skill => proposal.specialists[0].requiredSkills.includes(skill.name));
     if (skills.length !== proposal.specialists[0].requiredSkills.length) throw new Error('An assigned skill is no longer available.');
-    const intake = await requestIntake(rootPath, projectId);
     await this.current(rootPath, projectId, execution, attempt);
     const revision = intake.executions().revisions[execution.id]?.[attempt];
     const adjustments = adjustmentsForExecution(decisionDeliveryReceipts(rootPath, projectId), execution.id);
